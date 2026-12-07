@@ -13,12 +13,17 @@ use tracing::{error, info};
 const DATE_FORMAT: &str = "%Y-%m-%d";
 
 /// What happened to a delivery, i.e. what the notification is about.
+///
+/// Every event is about the delivery's rule, so the shared prefix is intended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum DeliveryEvent {
     /// A delivery was announced for the first time and got its rule.
     RuleCreated,
     /// A later announcement moved the window of an existing rule.
     RuleMoved,
+    /// The package was delivered, so its rule was deleted.
+    RuleDeleted,
 }
 
 impl DeliveryEvent {
@@ -27,6 +32,7 @@ impl DeliveryEvent {
         match self {
             DeliveryEvent::RuleCreated => "created",
             DeliveryEvent::RuleMoved => "moved",
+            DeliveryEvent::RuleDeleted => "deleted",
         }
     }
 }
@@ -43,6 +49,9 @@ pub struct DeliveryNotification<'a> {
     pub window: &'a DeliveryWindow,
     /// Only set for `RuleMoved`.
     pub previousWindow: Option<&'a DeliveryWindow>,
+    /// How many other rules of the same delivery id are still active - only for a delivery split
+    /// into packages (an Amazon order), `None` for one that is a single package anyway.
+    pub remainingRules: Option<usize>,
 }
 
 /*
@@ -93,6 +102,16 @@ impl Notifier {
         }
     }
 
+    /// A notifier that sends nothing, for tests of the code that notifies.
+    #[cfg(test)]
+    pub fn withoutSinks(logTx: mpsc::Sender<LogEvent>) -> Self {
+        Notifier {
+            sinks: Vec::new(),
+            doorbellAddress: String::new(),
+            logTx,
+        }
+    }
+
     /// Sends one notification to every sink. Errors are logged, never propagated.
     pub async fn notify(&self, notification: &DeliveryNotification<'_>) {
         if self.sinks.is_empty() {
@@ -100,7 +119,7 @@ impl Notifier {
         }
         let values = self.valuesOf(notification);
         for sink in &self.sinks {
-            match sink.send(&values).await {
+            match sink.send(notification.event, &values).await {
                 Ok(()) => {
                     info!("Sink {}: notified about delivery {}", sink.name(), notification.deliveryId);
                     self.logEvent(
@@ -144,6 +163,11 @@ impl Notifier {
             .set("ruleName", notification.ruleName)
             .set("source", notification.sourceName)
             .set("doorbellServerAddress", &self.doorbellAddress)
+            .set(
+                "remainingRulesCount",
+                // A delivery that is not split into packages has no other rules.
+                notification.remainingRules.unwrap_or(0).to_string(),
+            )
     }
 
     async fn logEvent(&self, eventType: LogEventType, details: String) {

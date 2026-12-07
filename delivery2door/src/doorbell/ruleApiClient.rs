@@ -129,6 +129,18 @@ impl RuleApiClient {
         Ok(())
     }
 
+    /// Deletes a rule. One that is gone already counts as deleted - the goal is reached either way.
+    pub async fn deleteRule(&self, id: i64) -> Result<(), ApiError> {
+        let url = format!("{}/api/rules/{}", self.baseUrl, id);
+        match self.send(self.client.delete(&url)).await {
+            Ok(_) | Err(ApiError::NotFound) => {
+                debug!("Deleted doorbell rule {}", id);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Reads a rule back, e.g. to check whether it still exists.
     ///
     /// Not needed by the reconciler - an update answers 404 if the rule is gone - but part of the

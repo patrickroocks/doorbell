@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+pub mod blockMode;
 pub mod crawler;
 pub mod datePattern;
 pub mod deliveryWindow;

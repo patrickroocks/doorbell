@@ -1,23 +1,28 @@
 use crate::common::CrawlItem;
 use crate::configStore::CrawlerConfig;
+use crate::crawlers::blockMode::{BlockPatterns, comparableReceiver, findBlocks};
 use crate::crawlers::crawler::{Crawler, DeliveryAnnouncement};
 use crate::crawlers::datePattern::{DatePattern, PatternError};
 use crate::crawlers::deliveryWindow::{DatePatterns, DeliveryWindow, WindowRules, findWindow};
 use crate::util::textNormalize::normalizeForParsing;
 
 use regex::Regex;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Crawler that finds delivery ids and delivery windows by applying configured patterns.
 ///
 /// This covers the "dhl-mail" crawler and every other announcement that can be described by a
 /// pattern - the crawler itself has no provider specific knowledge.
+///
+/// With `productLine` configured it works in block mode (see `blockMode`): one announcement per
+/// package, read from the plain text part only.
 pub struct RegexCrawler {
     name: String,
     namePrefix: String,
     deliveryIdentifier: Regex,
     datePatterns: DatePatterns,
     windowRules: WindowRules,
+    blocks: Option<BlockPatterns>,
 }
 
 /// Why a crawler could not be built from its config entry.
@@ -30,6 +35,9 @@ pub enum CrawlerError {
     DeliveryDateToday(PatternError),
     DeliveryDateRelativeDay(PatternError),
     DeliveryDateFuture(PatternError),
+    ProductLine(regex::Error),
+    QuantityLine(regex::Error),
+    DeliveredMarker(regex::Error),
 }
 
 impl std::fmt::Display for CrawlerError {
@@ -39,17 +47,28 @@ impl std::fmt::Display for CrawlerError {
             CrawlerError::DeliveryDateToday(e) => write!(f, "deliveryDateToday: {}", e),
             CrawlerError::DeliveryDateRelativeDay(e) => write!(f, "deliveryDateRelativeDay: {}", e),
             CrawlerError::DeliveryDateFuture(e) => write!(f, "deliveryDateFuture: {}", e),
+            CrawlerError::ProductLine(e) => write!(f, "productLine: {}", e),
+            CrawlerError::QuantityLine(e) => write!(f, "quantityLine: {}", e),
+            CrawlerError::DeliveredMarker(e) => write!(f, "deliveredMarker: {}", e),
         }
     }
 }
 
 impl RegexCrawler {
     pub fn new(name: &str, cfg: &CrawlerConfig, windowRules: WindowRules) -> Result<Self, CrawlerError> {
-        let compilePattern = |pattern: &Option<String>| -> Result<Option<DatePattern>, PatternError> {
-            match pattern {
-                Some(p) => Ok(Some(DatePattern::new(p)?)),
-                None => Ok(None),
-            }
+        let compilePattern = |patterns: &Vec<String>| -> Result<Vec<DatePattern>, PatternError> {
+            patterns.iter().map(|pattern| DatePattern::new(pattern)).collect()
+        };
+        let compileRegex = |pattern: &Option<String>| pattern.as_deref().map(Regex::new).transpose();
+
+        let blocks = match compileRegex(&cfg.productLine).map_err(CrawlerError::ProductLine)? {
+            Some(productLine) => Some(BlockPatterns {
+                productLine,
+                quantityLine: compileRegex(&cfg.quantityLine).map_err(CrawlerError::QuantityLine)?,
+                deliveredMarker: compileRegex(&cfg.deliveredMarker).map_err(CrawlerError::DeliveredMarker)?,
+                receiver: cfg.receiver.as_deref().map(comparableReceiver),
+            }),
+            None => None,
         };
 
         Ok(RegexCrawler {
@@ -62,6 +81,7 @@ impl RegexCrawler {
                 future: compilePattern(&cfg.deliveryDateFuture).map_err(CrawlerError::DeliveryDateFuture)?,
             },
             windowRules,
+            blocks,
         })
     }
 
@@ -116,6 +136,27 @@ impl Crawler for RegexCrawler {
     }
 
     fn findAnnouncements(&self, item: &CrawlItem) -> Vec<DeliveryAnnouncement> {
+        if let Some(blocks) = &self.blocks {
+            let Some(plainText) = &item.plainText else {
+                // Block mode reads the plain text only; the HTML part is not cut into blocks.
+                if !self.findDeliveryIds(item).is_empty() {
+                    warn!(
+                        "{}: {} has no plain text part, its packages cannot be read",
+                        self.name, item.description
+                    );
+                }
+                return Vec::new();
+            };
+            return findBlocks(
+                plainText,
+                &self.deliveryIdentifier,
+                blocks,
+                &self.datePatterns,
+                &self.windowRules,
+                item.sentAt,
+            );
+        }
+
         let ids = self.findDeliveryIds(item);
         if ids.is_empty() {
             return Vec::new();
@@ -127,6 +168,8 @@ impl Crawler for RegexCrawler {
             .map(|deliveryId| DeliveryAnnouncement {
                 deliveryId,
                 window: window.clone(),
+                products: Vec::new(),
+                delivered: false,
             })
             .collect()
     }
@@ -140,12 +183,34 @@ mod tests {
     /// Excerpt of a real DPD "Predict" mail, as its decoded `text/html` part reads. DPD sends no plain
     /// text part, and the announcement has a `<span>` in the middle of the sentence.
     const DPD_HTML: &str = r#"<td align="center" valign="top" style="font-family:Arial, sans-serif; font-size:21px; line-height:25px; color:#FFFFFF; font-weight:300;">Ihr Paket kommt heute<span class="em_mob_block"></span> zwischen 13:11 und 15:11 Uhr.</td></tr>
-<td align="left" valign="top" style="font-family:Arial, sans-serif; font-size:16px; line-height:21px; color:#414042; font-weight:300;">Gebrüder Weiss GmbH (Intern. B<br /><a href="https://my.dpd.de/redirect.aspx?action=2&parcelno=MPS0626501639956320261109&locale=de_DE&utm_source=predict&utm_medium=email&utm_campaign=pr-einr&utm_content=link-psnr" target="_blank" style="text-decoration:underline; color:#414042;"><span style="text-decoration:underline; color:#414042;">06265016399563</span></a></td>
-<a href="https://my.dpd.de/redirect.aspx?action=2&parcelno=MPS0626501639956320261109&locale=de_DE&utm_source=predict&utm_medium=email&utm_campaign=pr-ausr&utm_content=btn-live-track" target="_blank">Paket live verfolgen</a>"#;
+<td align="left" valign="top" style="font-family:Arial, sans-serif; font-size:16px; line-height:21px; color:#414042; font-weight:300;">Absender GmbH<br /><a href="https://my.dpd.de/redirect.aspx?action=2&parcelno=MPS0123456789012320261109&locale=de_DE&utm_source=predict&utm_medium=email&utm_campaign=pr-einr&utm_content=link-psnr" target="_blank" style="text-decoration:underline; color:#414042;"><span style="text-decoration:underline; color:#414042;">01234567890123</span></a></td>
+<a href="https://my.dpd.de/redirect.aspx?action=2&parcelno=MPS0123456789012320261109&locale=de_DE&utm_source=predict&utm_medium=email&utm_campaign=pr-ausr&utm_content=btn-live-track" target="_blank">Paket live verfolgen</a>"#;
+
+    /// Excerpt of a real Amazon "In Zustellung" mail of shipment-tracking@amazon.de, sent 2026-11-26
+    /// 11:21, as its decoded `text/plain` part reads. No time of day, only "Ankunft heute".
+    const AMAZON_ARRIVAL_TODAY_PLAIN: &str = "Bestellt\r\n\r\nVersendet\r\n\r\nIn Zustellung\r\n\r\nZugestellt\r\n\r\n\r\n\r\n\r\n\r\n\
+        Ankunft heute\r\n\r\n\r\n\r\nPatrick \u{2013} Musterstadt\r\n\r\nBestellnr.\r\n302-1111111-1111111\r\n\r\n\r\n\r\n\
+        Lieferung verfolgen\r\nhttps://www.amazon.de/progress-tracker/package?_encoding=UTF8&orderId=302-1111111-1111111&packageIndex=0\r\n";
+
+    /// The same announcement in the mail's decoded `text/html` part. The order number is in a `<span>`
+    /// of its own and starts with an invisible U+202B (right-to-left embedding).
+    const AMAZON_ARRIVAL_TODAY_HTML: &str = "<span class=\"rio-text rio-text-2786\">Ankunft heute</span></div></td></tr>\
+        <tr><td align=\"left\" style=\"font-size:0px;padding:0;word-break:break-word;\"><div style=\"font-size:15px;\">\
+        <span class=\"rio-text rio-text-2789\"><b>Patrick \u{2013} Musterstadt</b></span></div></td></tr>\
+        <tr><td align=\"left\" style=\"font-size:0px;padding:0;word-break:break-word;\"><div style=\"font-size:15px;\">\
+        <span class=\"rio-text rio-text-2792\"><span>Bestellnr.</span> <span>\u{202b}302-1111111-1111111</span></span></div></td></tr>";
 
     fn localTime(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> chrono::DateTime<Local> {
         let naive = NaiveDate::from_ymd_opt(year, month, day).unwrap().and_hms_opt(hour, minute, 0).unwrap();
         Local.from_local_datetime(&naive).earliest().unwrap()
+    }
+
+    fn testRules() -> WindowRules {
+        WindowRules {
+            tolerance: Duration::minutes(120),
+            fullDayStartHour: 8,
+            fullDayEndHour: 20,
+        }
     }
 
     /// The "dpd-mail" entry of the config.
@@ -153,26 +218,38 @@ mod tests {
         let cfg = CrawlerConfig {
             namePrefix: Some("DPD".to_string()),
             deliveryIdentifier: r#"dpd\.de/[^"\s]*parcelno=(?:MPS)?([0-9]{14})"#.to_string(),
-            deliveryDateToday: Some("zwischen {HH:MM} und {HH:MM} Uhr".to_string()),
-            deliveryDateRelativeDay: None,
-            deliveryDateFuture: None,
+            deliveryDateToday: vec!["zwischen {HH:MM} und {HH:MM} Uhr".to_string()],
+            ..CrawlerConfig::default()
         };
-        let rules = WindowRules {
-            tolerance: Duration::minutes(120),
-            fullDayStartHour: 8,
-            fullDayEndHour: 20,
+        RegexCrawler::new("dpd-mail", &cfg, testRules()).unwrap()
+    }
+
+    /// The "amazon-mail" entry of the config. Between "Bestellnr." and the number the identifier
+    /// skips whitespace, HTML tags and invisible format characters, so the HTML part works as well.
+    fn amazonCrawler() -> RegexCrawler {
+        let cfg = CrawlerConfig {
+            namePrefix: Some("Amazon".to_string()),
+            deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
+            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
+            ..CrawlerConfig::default()
         };
-        RegexCrawler::new("dpd-mail", &cfg, rules).unwrap()
+        RegexCrawler::new("amazon-mail", &cfg, testRules()).unwrap()
     }
 
     fn itemOf(decodedText: &str) -> CrawlItem {
+        mailItem(&[decodedText], localTime(2026, 11, 10, 9, 52))
+    }
+
+    fn mailItem(decodedTexts: &[&str], sentAt: chrono::DateTime<Local>) -> CrawlItem {
         CrawlItem {
-            itemId: "<test@service.dpd.de>".to_string(),
+            itemId: "<test@example.de>".to_string(),
             sequence: None,
             description: "test".to_string(),
-            sentAt: localTime(2026, 11, 10, 9, 52),
+            sentAt,
             rawText: String::new(),
-            decodedTexts: vec![decodedText.to_string()],
+            decodedTexts: decodedTexts.iter().map(|t| t.to_string()).collect(),
+            plainText: None,
         }
     }
 
@@ -182,7 +259,7 @@ mod tests {
         // The same parcel is linked twice; the "MPS" prefix and the date suffix are not part of the id,
         // which is the parcel number the mail shows.
         assert_eq!(announcements.len(), 1);
-        assert_eq!(announcements[0].deliveryId, "06265016399563");
+        assert_eq!(announcements[0].deliveryId, "01234567890123");
         let window = announcements[0].window.as_ref().expect("window has to be found");
         assert_eq!(window.from, localTime(2026, 11, 10, 11, 11));
         assert_eq!(window.to, localTime(2026, 11, 10, 17, 11));
@@ -190,7 +267,199 @@ mod tests {
 
     #[test]
     fn dpdCrawlerIgnoresOtherCarriers() {
-        let dhl = r#"<a href="https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode=357820075428">"#;
+        let dhl = r#"<a href="https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode=123456789012">"#;
         assert!(dpdCrawler().findAnnouncements(&itemOf(dhl)).is_empty());
+    }
+
+    // ---------------------------- Amazon ----------------------------
+
+    /// The whole day the mail was sent on: "Ankunft heute" names no time.
+    fn assertArrivalOn26thOfNovember(announcements: &[DeliveryAnnouncement]) {
+        assert_eq!(announcements.len(), 1);
+        assert_eq!(announcements[0].deliveryId, "302-1111111-1111111");
+        let window = announcements[0].window.as_ref().expect("window has to be found");
+        assert_eq!(window.from, localTime(2026, 11, 26, 8, 0));
+        assert_eq!(window.to, localTime(2026, 11, 26, 20, 0));
+    }
+
+    #[test]
+    fn amazonArrivalTodayMailYieldsOrderNumberAndWholeDay() {
+        // Both parts, as the mail source delivers them; the order number is reported once.
+        let item = mailItem(
+            &[AMAZON_ARRIVAL_TODAY_PLAIN, AMAZON_ARRIVAL_TODAY_HTML],
+            localTime(2026, 11, 26, 11, 21),
+        );
+        assertArrivalOn26thOfNovember(&amazonCrawler().findAnnouncements(&item));
+    }
+
+    #[test]
+    fn amazonArrivalTodayIsFoundInThePlainTextPartAlone() {
+        let item = mailItem(&[AMAZON_ARRIVAL_TODAY_PLAIN], localTime(2026, 11, 26, 11, 21));
+        assertArrivalOn26thOfNovember(&amazonCrawler().findAnnouncements(&item));
+    }
+
+    #[test]
+    fn amazonArrivalTodayIsFoundInTheHtmlPartAlone() {
+        // The tags and the U+202B between "Bestellnr." and the number must not hide it.
+        let item = mailItem(&[AMAZON_ARRIVAL_TODAY_HTML], localTime(2026, 11, 26, 11, 21));
+        assertArrivalOn26thOfNovember(&amazonCrawler().findAnnouncements(&item));
+    }
+
+    #[test]
+    fn amazonCrawlerIgnoresOtherCarriers() {
+        assert!(amazonCrawler().findAnnouncements(&itemOf(DPD_HTML)).is_empty());
+    }
+
+    // ---------------------------- Amazon, block mode ----------------------------
+
+    const ORDER_2026_11_23: &str = include_str!("testdata/amazon-order-confirmation-2026-11-23.txt");
+    const IN_DELIVERY_2026_11_26: &str = include_str!("testdata/amazon-in-delivery-2026-11-26.txt");
+    const DELIVERED_2026_11_26: &str = include_str!("testdata/amazon-delivered-2026-11-26.txt");
+    const ORDER_2026_12_07: &str = include_str!("testdata/amazon-order-confirmation-2026-12-07.txt");
+
+    /// The "amazon-mail" entry of the config, in block mode.
+    fn amazonBlockCrawler() -> RegexCrawler {
+        let cfg = CrawlerConfig {
+            namePrefix: Some("Amazon".to_string()),
+            receiver: Some("Patrick - Musterstadt".to_string()),
+            deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
+            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
+            deliveryDateFuture: vec!["Ankunft {Weekday}".to_string(), "Zustellung: {Weekday}".to_string()],
+            deliveredMarker: Some(r"\bzugestellt\b".to_string()),
+            productLine: Some(r"(?m)^\* (.+)$".to_string()),
+            quantityLine: Some(r"Menge: (\d+)".to_string()),
+        };
+        RegexCrawler::new("amazon-mail", &cfg, testRules()).unwrap()
+    }
+
+    /// A mail with only its plain text part, with the line ends a mail really has.
+    fn plainMail(text: &str, sentAt: chrono::DateTime<Local>) -> CrawlItem {
+        let mut item = mailItem(&[], sentAt);
+        item.plainText = Some(text.replace('\n', "\r\n"));
+        item
+    }
+
+    fn titlesOf(announcement: &DeliveryAnnouncement) -> Vec<&str> {
+        // The start of each title is enough to tell them apart.
+        announcement.products.iter().map(|product| product.title.split_whitespace().next().unwrap_or("")).collect()
+    }
+
+    fn fullDay(year: i32, month: u32, day: u32) -> Option<DeliveryWindow> {
+        Some(DeliveryWindow {
+            from: localTime(year, month, day, 8, 0),
+            to: localTime(year, month, day, 20, 0),
+        })
+    }
+
+    #[test]
+    fn orderConfirmationYieldsOneBlockPerPackage() {
+        // Sent Monday 2026-11-23: one order in three packages (Sa, Fr, Mi), and a second order.
+        let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(ORDER_2026_11_23, localTime(2026, 11, 23, 8, 55)));
+        let ids: Vec<&str> = blocks.iter().map(|block| block.deliveryId.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "302-1111111-1111111",
+                "302-1111111-1111111",
+                "302-1111111-1111111",
+                "302-2222222-2222222"
+            ]
+        );
+        assert_eq!(blocks[0].window, fullDay(2026, 11, 28));
+        assert_eq!(blocks[1].window, fullDay(2026, 11, 27));
+        assert_eq!(blocks[2].window, fullDay(2026, 11, 25));
+        assert_eq!(blocks[3].window, fullDay(2026, 11, 27));
+        assert_eq!(titlesOf(&blocks[0]), vec!["Nagellack"]);
+        assert_eq!(
+            titlesOf(&blocks[1]),
+            vec!["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"]
+        );
+        assert_eq!(titlesOf(&blocks[2]), vec!["Regenponcho", "Permanentmarker"]);
+        assert_eq!(titlesOf(&blocks[3]), vec!["Lagerboxen"]);
+        // The "Zugestellt" step of the progress bar at the top is not a delivery.
+        assert!(blocks.iter().all(|block| !block.delivered));
+        assert!(blocks.iter().all(|block| block.products.iter().all(|product| product.quantity == 1)));
+    }
+
+    #[test]
+    fn orderConfirmationWithSeveralPackagesOfTheSameDay() {
+        // Sent Monday 2026-12-07: the second order comes in three packages, Mi / Do / Mi.
+        let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(ORDER_2026_12_07, localTime(2026, 12, 7, 11, 21)));
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].deliveryId, "302-3333333-3333333");
+        assert!(blocks[1..].iter().all(|block| block.deliveryId == "302-4444444-4444444"));
+        assert_eq!(blocks[1].window, fullDay(2026, 12, 9));
+        assert_eq!(blocks[2].window, fullDay(2026, 12, 10));
+        assert_eq!(titlesOf(&blocks[2]), vec!["Heißklebesticks"]);
+        assert_eq!(blocks[3].window, fullDay(2026, 12, 9));
+        assert_eq!(blocks[3].products.len(), 12);
+    }
+
+    #[test]
+    fn inDeliveryMailYieldsTheShippedPackage() {
+        // Only three of the four "Freitag" products of the order confirmation are in it.
+        let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(IN_DELIVERY_2026_11_26, localTime(2026, 11, 26, 11, 21)));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].window, fullDay(2026, 11, 26));
+        assert!(!blocks[0].delivered);
+        assert_eq!(titlesOf(&blocks[0]), vec!["Etikettendrucker", "Kleinteilboxen", "Wandteppich"]);
+    }
+
+    #[test]
+    fn deliveredMailYieldsADeliveredBlockWithoutWindow() {
+        let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(DELIVERED_2026_11_26, localTime(2026, 11, 26, 17, 26)));
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].delivered);
+        assert_eq!(blocks[0].window, None);
+        assert_eq!(titlesOf(&blocks[0]), vec!["Etikettendrucker", "Kleinteilboxen", "Wandteppich"]);
+    }
+
+    #[test]
+    fn blocksOfOtherReceiversAreSkipped() {
+        // The order confirmation with the first package going to somebody else.
+        let mixed = ORDER_2026_11_23.replacen("Patrick \u{2013} Musterstadt", "Erika \u{2013} Beispielort", 1);
+        let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(&mixed, localTime(2026, 11, 23, 8, 55)));
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(
+            titlesOf(&blocks[0]),
+            vec!["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"]
+        );
+
+        let foreign = IN_DELIVERY_2026_11_26.replace("Patrick \u{2013} Musterstadt", "Erika \u{2013} Beispielort");
+        assert!(amazonBlockCrawler().findAnnouncements(&plainMail(&foreign, localTime(2026, 11, 26, 11, 21))).is_empty());
+    }
+
+    #[test]
+    fn receiverIgnoresDashesWhitespaceAndCase() {
+        // The config has a hyphen, the mail an en dash.
+        assert_eq!(
+            comparableReceiver("Patrick - Musterstadt"),
+            comparableReceiver("Patrick \u{2013} Musterstadt")
+        );
+        assert_eq!(
+            comparableReceiver("patrick-MUSTERSTADT"),
+            comparableReceiver("Patrick \u{2014}  Musterstadt")
+        );
+        assert_ne!(
+            comparableReceiver("Patrick - Musterstadt"),
+            comparableReceiver("Erika - Beispielort")
+        );
+    }
+
+    #[test]
+    fn quantitiesAreReadAndRepeatedTitlesAdded() {
+        let text = "Ankunft morgen\nPatrick \u{2013} Musterstadt\nBestellnr.\n305-0000000-0000001\n\
+                    * Kissen\n  Menge: 2\n  9.99 EUR\n* Lampe\n  Menge: 1\n* Kissen\n  Menge: 1\n";
+        let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(text, localTime(2026, 11, 23, 8, 55)));
+        let products: Vec<(&str, u32)> = blocks[0].products.iter().map(|p| (p.title.as_str(), p.quantity)).collect();
+        assert_eq!(products, vec![("Kissen", 3), ("Lampe", 1)]);
+    }
+
+    #[test]
+    fn blockModeNeedsThePlainTextPart() {
+        // Only the HTML part: the order number is there, but no package can be read from it.
+        let item = mailItem(&[AMAZON_ARRIVAL_TODAY_HTML], localTime(2026, 11, 26, 11, 21));
+        assert!(amazonBlockCrawler().findAnnouncements(&item).is_empty());
     }
 }

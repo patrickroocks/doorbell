@@ -1,6 +1,4 @@
-use crate::configStore::ConfigStore;
-// This contains secretConfig::generateUploadURL(ngrokTunnelAddress) and secretConfig::getFetchURL()
-use crate::secretConfig;
+use crate::configStore::{ConfigStore, NgrokConfig};
 use crate::util::notifyWithState::NotifyWithState;
 
 use reqwest;
@@ -21,6 +19,7 @@ http://127.0.0.1:4040/api/tunnels
 
 pub struct NgrokUpdater {
     cfg: Arc<ConfigStore>,
+    ngrokCfg: NgrokConfig,
     tunnelAddress: Option<String>,
     uploaded: bool,
     ngrokChild: Option<tokio::process::Child>,
@@ -36,12 +35,14 @@ Starts and stops the ngrok process as needed.
 
 Arguments:
 - cfg: The global config
+- ngrokCfg: The ngrok section of the config (doorgateway address, API key, upload URL schema)
 - cancelNotify: Notification for cancellation. The ngrok updater process has to be stopped before the main program exits.
 */
 impl NgrokUpdater {
-    pub fn new(cfg: Arc<ConfigStore>, cancelNotify: Arc<NotifyWithState>) -> Self {
+    pub fn new(cfg: Arc<ConfigStore>, ngrokCfg: NgrokConfig, cancelNotify: Arc<NotifyWithState>) -> Self {
         NgrokUpdater {
             cfg,
+            ngrokCfg,
             tunnelAddress: None,
             uploaded: false,
             ngrokChild: None,
@@ -146,14 +147,14 @@ impl NgrokUpdater {
 
     pub async fn uploadAddress(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(tunnelAddress) = &self.tunnelAddress {
-            let uploadCommand = secretConfig::generateUploadURL(tunnelAddress);
+            let uploadCommand = self.ngrokCfg.generateUploadURL(tunnelAddress);
             // The upload URL carries the API key in its query string, and reqwest errors carry the
             // URL they were built from - so the URL must be stripped before the error is logged.
             let resp = reqwest::get(uploadCommand).await.map_err(|e| e.without_url())?;
             let respText = resp.text().await.map_err(|e| e.without_url())?;
             if respText == "success" {
                 info!("Tunnel address uploaded successfully: {}", tunnelAddress);
-                info!("Service is accessible at: {}", secretConfig::getFetchURL());
+                info!("Service is accessible at: {}", self.ngrokCfg.getFetchURL());
                 self.uploaded = true;
             } else {
                 return Err(Box::new(std::io::Error::new(

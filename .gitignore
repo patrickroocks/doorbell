@@ -1,7 +1,6 @@
 # Secrets
 arduinoSecrets.cpp
 secrets.inc.php
-secretConfig.rs
 
 # Client artefacts
 /client/build/*

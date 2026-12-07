@@ -90,7 +90,7 @@ pub fn ruleSpecForWindow(
     })
 }
 
-/// Name of the rule in the doorbell UI, e.g. "DHL 357820075428" or "Amazon 305-3203050-2444367" -
+/// Name of the rule in the doorbell UI, e.g. "DHL 123456789012" or "Amazon 302-5555555-5555555" -
 /// recognizable, and it says which carrier the rule came from.
 pub fn ruleName(namePrefix: &str, deliveryId: &str) -> String {
     let prefix = namePrefix.trim();
@@ -137,7 +137,7 @@ mod tests {
     }
 
     fn mapAt(window: &DeliveryWindow, now: DateTime<Local>) -> Result<RuleSpec, MappingError> {
-        ruleSpecForWindow("357820075428", "DHL", window, &testConfig(), now)
+        ruleSpecForWindow("123456789012", "DHL", window, &testConfig(), now)
     }
 
     #[test]
@@ -145,7 +145,7 @@ mod tests {
         // The "am Mittwoch, den 12.08." case of the real mail.
         let window = windowOf(localTime(2026, 8, 12, 8, 0), localTime(2026, 8, 12, 20, 0));
         let spec = mapAt(&window, localTime(2026, 8, 11, 10, 0)).unwrap();
-        assert_eq!(spec.name, "DHL 357820075428");
+        assert_eq!(spec.name, "DHL 123456789012");
         assert_eq!(spec.startDate, "2026-08-12");
         assert_eq!(spec.endDate, "2026-08-12");
         assert_eq!(spec.activationTime, "08:00");
@@ -227,19 +227,19 @@ mod tests {
         // after DHL just because that crawler is configured first.
         let window = windowOf(localTime(2026, 8, 12, 8, 0), localTime(2026, 8, 12, 20, 0));
         let spec = ruleSpecForWindow(
-            "305-3203050-2444367",
+            "302-5555555-5555555",
             "Amazon",
             &window,
             &testConfig(),
             localTime(2026, 8, 11, 10, 0),
         )
         .unwrap();
-        assert_eq!(spec.name, "Amazon 305-3203050-2444367");
+        assert_eq!(spec.name, "Amazon 302-5555555-5555555");
     }
 
     #[test]
     fn anEmptyPrefixLeavesJustTheDeliveryId() {
-        assert_eq!(ruleName("", "357820075428"), "357820075428");
-        assert_eq!(ruleName("  DHL ", "357820075428"), "DHL 357820075428");
+        assert_eq!(ruleName("", "123456789012"), "123456789012");
+        assert_eq!(ruleName("  DHL ", "123456789012"), "DHL 123456789012");
     }
 }

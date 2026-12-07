@@ -1,3 +1,4 @@
+use crate::notifications::notifier::DeliveryEvent;
 use crate::notifications::template::NotificationValues;
 
 use std::fmt;
@@ -33,5 +34,7 @@ pub trait NotificationSink: Send + Sync {
     fn name(&self) -> &str;
 
     /// Delivers one notification. Failing must not stop anything else: the caller only logs it.
-    fn send(&self, values: &NotificationValues) -> SendFuture<'_>;
+    ///
+    /// The event picks the text: a sink may word an expected delivery differently from a done one.
+    fn send(&self, event: DeliveryEvent, values: &NotificationValues) -> SendFuture<'_>;
 }

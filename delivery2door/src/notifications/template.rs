@@ -29,7 +29,7 @@ pub struct NotificationValues {
 
 /// Every placeholder a template may contain. A template using anything else is a config error, which
 /// is reported at startup instead of silently leaving the word in the message.
-pub const PLACEHOLDERS: [&str; 11] = [
+pub const PLACEHOLDERS: [&str; 12] = [
     "event",
     "previousWindowNote",
     "carrier",
@@ -41,6 +41,7 @@ pub const PLACEHOLDERS: [&str; 11] = [
     "ruleName",
     "source",
     "doorbellServerAddress",
+    "remainingRulesCount",
 ];
 
 fn knownPlaceholders() -> String {

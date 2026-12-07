@@ -42,12 +42,14 @@ Updates the .toml files. Do this after a update of rust.
 
 ```
 cargo install cargo-edit
+cargo update
 cargo upgrade
 ```
 
 Also update incompatible dependencies, code might have to be fixed afterwards:
 
 ```
+cargo update
 cargo upgrade --incompatible
 ```
 
@@ -81,6 +83,26 @@ Run it:
 See `cfg/config_release.json.example` for an example configuration. This file has to be renamed to `cfg/config_release.json`. The list of MQTT servers is tried in order until a connection is successful. Special attributes are:
 
 * `rebootDeviceOnConnect`: If true, the device is rebooted when it connects via this broker. With this, we move the MQTT broker from the device to the Raspi.
+
+## ngrok
+
+The optional section `ngrok` starts an ngrok tunnel to the HTTP port and uploads its address to the doorgateway (`http-redirect/setServerAddress.php`), which then redirects to the tunnel:
+
+```json
+"ngrok": {
+    "enabled": true,
+    "apiKey": "YOUR_API_KEY_HERE",
+    "doorgateWayAddress": "https://your-domain.example/doorgateway",
+    "doorgateWayUploadSchema": "{DOORGATEWAY_ADDR}/setServerAddress.php?API_KEY={API_KEY}&ADDRESS={NGROK_ADDRESS}"
+}
+```
+
+* Without this section, or without `"enabled": true`, ngrok is not used.
+* `apiKey`: corresponds to `$API_KEY` in `http-redirect/secrets.inc.php`.
+* `doorgateWayAddress`: the address under which the server is reachable from outside.
+* `doorgateWayUploadSchema`: the upload URL. The placeholders `{DOORGATEWAY_ADDR}`, `{API_KEY}` and `{NGROK_ADDRESS}` are replaced by the values above and the current tunnel address.
+
+Do not run a second server with the productive ngrok config: it would overwrite the address uploaded by the server on the Raspi.
 
 # Service state
 
@@ -121,7 +143,7 @@ The body is the same in both directions, so a rule read back can be sent again u
 ```bash
 curl -X POST localhost:3001/api/rules -H 'Authorization: Bearer TOKEN' \
   -H 'Content-Type: application/json' \
-  -d '{"name":"DHL 357820075428","enabled":true,"autoAck":true,"singleShot":false,
+  -d '{"name":"DHL 123456789012","enabled":true,"autoAck":true,"singleShot":false,
        "deleteAtEnd":true,"startDate":"2026-08-12","endDate":"2026-08-12",
        "activationTime":"11:45","deactivationTime":"17:15"}'
 ```

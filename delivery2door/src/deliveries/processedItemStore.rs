@@ -19,6 +19,12 @@ const STATE_TABLE: &str = "sourceState";
 const GENERATION_COL: &str = "generation";
 const HIGHEST_SEQUENCE_COL: &str = "highestSequence";
 
+const INFO_TABLE: &str = "storeInfo";
+const KEY_COL: &str = "key";
+const VALUE_COL: &str = "value";
+/// Key of the build that crawled the stored items, see `forgetRecentAfterNewBuild`.
+const CRAWLER_BUILD_KEY: &str = "crawlerBuild";
+
 // Separator of the delivery ids of one item. Delivery ids are alphanumeric, so this cannot clash.
 const DELIVERY_ID_SEPARATOR: &str = ",";
 
@@ -41,6 +47,16 @@ pub struct ProcessedItem {
     pub description: String,
     pub processedAt: DateTime<Local>,
     pub deliveryIds: Vec<String>,
+}
+
+/// What `forgetRecentAfterNewBuild` made the sources read again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recrawl {
+    /// The build that crawled before, `None` on the first start with this mechanism.
+    pub previousBuild: Option<String>,
+    pub forgottenItems: usize,
+    /// Sources whose position was dropped, sorted.
+    pub sources: Vec<String>,
 }
 
 struct StoreInner {
@@ -77,6 +93,10 @@ impl ProcessedItemStore {
             error!("Failed to open delivery database {}: {}", APP_PATHS.deliveryDbFile.display(), e);
             std::process::exit(1);
         });
+        Self::withConnection(connection)
+    }
+
+    fn withConnection(connection: Connection) -> Self {
         Self::initSchema(&connection);
 
         let knownIds = Self::loadKnownIds(&connection);
@@ -115,6 +135,10 @@ impl ProcessedItemStore {
                  {SOURCE_COL}           TEXT PRIMARY KEY,
                  {GENERATION_COL}       INTEGER NOT NULL,
                  {HIGHEST_SEQUENCE_COL} INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS {INFO_TABLE} (
+                 {KEY_COL}   TEXT PRIMARY KEY,
+                 {VALUE_COL} TEXT NOT NULL
              );"
         );
         connection.execute_batch(&schema).unwrap_or_else(|e| {
@@ -248,7 +272,80 @@ impl ProcessedItemStore {
         info!("Forgot all processed items of source {}", sourceName);
     }
 
+    /// Makes the sources read the recent items again if they were crawled by another build.
+    ///
+    /// A new build - or a new config, `build` names both - may find what the old one missed: a
+    /// pattern was fixed, a crawler added. Items are otherwise processed exactly once, forever, so
+    /// without this a mail of today that the old build overlooked would stay overlooked.
+    ///
+    /// Everything processed since `since` (the start of today) is forgotten, and so is the position of
+    /// every source it came from: the UID watermark would skip those mails on the server already. The
+    /// next poll then asks for the whole `lookBackDays` again, but only downloads the forgotten ones -
+    /// the others are still known by their Message-ID.
+    ///
+    /// Reading a mail again is harmless: the reconciler ignores a delivery that is unchanged or done.
+    ///
+    /// Returns `None` if `build` is the one that crawled last, i.e. nothing changed.
+    pub fn forgetRecentAfterNewBuild(&self, build: &str, since: DateTime<Local>) -> Option<Recrawl> {
+        let mut inner = self.inner.lock().unwrap();
+        let previousBuild = Self::loadInfo(&inner.connection, CRAWLER_BUILD_KEY);
+        if previousBuild.as_deref() == Some(build) {
+            return None;
+        }
+
+        let selectSources = format!("SELECT DISTINCT {SOURCE_COL} FROM {ITEMS_TABLE} WHERE {PROCESSED_AT_COL} >= ?1 ORDER BY {SOURCE_COL}");
+        let deleteItems = format!("DELETE FROM {ITEMS_TABLE} WHERE {PROCESSED_AT_COL} >= ?1");
+        let deleteState = format!("DELETE FROM {STATE_TABLE} WHERE {SOURCE_COL} = ?1");
+        let storeBuild = format!("INSERT OR REPLACE INTO {INFO_TABLE} ({KEY_COL}, {VALUE_COL}) VALUES (?1, ?2)");
+
+        // One transaction: forgetting the items without their positions would not read them again,
+        // and storing the build without forgetting would never read them again.
+        let result = (|| -> rusqlite::Result<(Vec<String>, usize)> {
+            let tx = inner.connection.unchecked_transaction()?;
+            let sources: Vec<String> = {
+                let mut stmt = tx.prepare(&selectSources)?;
+                stmt.query_map(rusqlite::params![since.timestamp()], |row| row.get(0))?.collect::<Result<_, _>>()?
+            };
+            let forgottenItems = tx.execute(&deleteItems, rusqlite::params![since.timestamp()])?;
+            for source in &sources {
+                tx.execute(&deleteState, rusqlite::params![source])?;
+            }
+            tx.execute(&storeBuild, rusqlite::params![CRAWLER_BUILD_KEY, build])?;
+            tx.commit()?;
+            Ok((sources, forgottenItems))
+        })();
+
+        let (sources, forgottenItems) = match result {
+            Ok(result) => result,
+            Err(e) => {
+                error!("Failed to forget the items processed by the previous build: {}", e);
+                return None;
+            }
+        };
+        for source in &sources {
+            inner.positions.remove(source);
+        }
+        inner.knownIds = Self::loadKnownIds(&inner.connection);
+        info!(
+            "Build changed ({} -> {}): {} item(s) processed since {} will be read again",
+            previousBuild.as_deref().unwrap_or("unknown"),
+            build,
+            forgottenItems,
+            since.format("%Y-%m-%d %H:%M")
+        );
+        Some(Recrawl {
+            previousBuild,
+            forgottenItems,
+            sources,
+        })
+    }
+
     // --------------------------- Loading ---------------------------
+
+    fn loadInfo(connection: &Connection, key: &str) -> Option<String> {
+        let sql = format!("SELECT {VALUE_COL} FROM {INFO_TABLE} WHERE {KEY_COL} = ?1");
+        connection.query_row(&sql, rusqlite::params![key], |row| row.get(0)).ok()
+    }
 
     fn loadKnownIds(connection: &Connection) -> HashSet<String> {
         let sql = format!("SELECT {ITEM_ID_COL} FROM {ITEMS_TABLE}");
@@ -301,4 +398,98 @@ fn splitDeliveryIds(stored: &str) -> Vec<String> {
         return Vec::new();
     }
     stored.split(DELIVERY_ID_SEPARATOR).map(|id| id.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, NaiveDate};
+
+    fn localTime(day: u32, hour: u32) -> DateTime<Local> {
+        let naive = NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(hour, 0, 0).unwrap();
+        Local.from_local_datetime(&naive).earliest().unwrap()
+    }
+
+    /// A store in which `build` processed the items, each of them raising its source's position.
+    fn storeCrawledBy(build: &str, items: &[(&str, &str, u32, DateTime<Local>)]) -> ProcessedItemStore {
+        let store = ProcessedItemStore::withConnection(Connection::open_in_memory().unwrap());
+        // On the empty store this only registers the build.
+        store.forgetRecentAfterNewBuild(build, localTime(1, 0));
+        for (itemId, sourceName, sequence, processedAt) in items {
+            store.recordProcessed(&ProcessedItem {
+                itemId: itemId.to_string(),
+                sourceName: sourceName.to_string(),
+                sequence: Some(*sequence),
+                description: String::new(),
+                processedAt: *processedAt,
+                deliveryIds: Vec::new(),
+            });
+            let position = SourcePosition {
+                generation: 1,
+                highestSequence: *sequence,
+            };
+            store.setPosition(sourceName, position);
+        }
+        store
+    }
+
+    #[test]
+    fn newBuildForgetsTodaysItemsAndTheirSourcePositions() {
+        let today = localTime(7, 0);
+        let store = storeCrawledBy(
+            "build 1",
+            &[
+                ("<yesterday@a>", "mailA", 1, today - Duration::hours(2)),
+                ("<today@a>", "mailA", 2, localTime(7, 9)),
+                ("<yesterday@b>", "mailB", 5, today - Duration::hours(1)),
+            ],
+        );
+
+        let recrawl = store.forgetRecentAfterNewBuild("build 2", today).expect("a new build has to re-crawl");
+        assert_eq!(recrawl.previousBuild.as_deref(), Some("build 1"));
+        assert_eq!(recrawl.forgottenItems, 1);
+        assert_eq!(recrawl.sources, vec!["mailA".to_string()]);
+
+        assert!(!store.isKnown("<today@a>"));
+        assert!(store.isKnown("<yesterday@a>"));
+        assert!(store.isKnown("<yesterday@b>"));
+        // Without dropping the watermark the server would not even offer today's mail again.
+        assert_eq!(store.position("mailA"), None);
+        assert_eq!(
+            store.position("mailB"),
+            Some(SourcePosition {
+                generation: 1,
+                highestSequence: 5
+            })
+        );
+
+        // The next start of build 2 is a plain restart.
+        assert_eq!(store.forgetRecentAfterNewBuild("build 2", today), None);
+    }
+
+    #[test]
+    fn sameBuildForgetsNothing() {
+        let today = localTime(7, 0);
+        let store = storeCrawledBy("build 1", &[("<today@a>", "mailA", 2, localTime(7, 9))]);
+        assert_eq!(store.forgetRecentAfterNewBuild("build 1", today), None);
+        assert!(store.isKnown("<today@a>"));
+        assert!(store.position("mailA").is_some());
+    }
+
+    #[test]
+    fn unknownPreviousBuildCountsAsAnotherOne() {
+        // The first start with this mechanism: the database has items, but no build yet.
+        let store = ProcessedItemStore::withConnection(Connection::open_in_memory().unwrap());
+        store.recordProcessed(&ProcessedItem {
+            itemId: "<today@a>".to_string(),
+            sourceName: "mailA".to_string(),
+            sequence: Some(2),
+            description: String::new(),
+            processedAt: localTime(7, 9),
+            deliveryIds: Vec::new(),
+        });
+        let recrawl = store.forgetRecentAfterNewBuild("build 1", localTime(7, 0)).expect("has to re-crawl");
+        assert_eq!(recrawl.previousBuild, None);
+        assert!(!store.isKnown("<today@a>"));
+    }
 }

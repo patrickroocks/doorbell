@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 use std::fs;
 use tracing::error;
@@ -118,9 +118,13 @@ pub struct MailSinkConfig {
     pub security: MailSecurity,
     pub from: String,
     pub to: String,
-    /// Subject and body, with `{placeholder}`s - see `notifications::template`.
+    /// Subject and bodies, with `{placeholder}`s - see `notifications::template`. The subject is the
+    /// same for every notification.
     pub subject: String,
-    pub body: String,
+    /// Body of the mail about a rule that was created or moved: a delivery is expected.
+    pub bodyDeliveryExpected: String,
+    /// Body of the mail about a rule that was deleted: (a package of) the delivery has arrived.
+    pub bodyDeliveryDone: String,
 }
 
 /// One entry of the "notificationSinks" array, tagged by its "type" field. A future sink kind (push
@@ -139,9 +143,9 @@ impl NotificationSinkConfig {
     }
 
     /// The templates of this sink, so they can all be checked at startup.
-    pub fn templates(&self) -> [&str; 2] {
+    pub fn templates(&self) -> [&str; 3] {
         match self {
-            NotificationSinkConfig::Mail(cfg) => [&cfg.subject, &cfg.body],
+            NotificationSinkConfig::Mail(cfg) => [&cfg.subject, &cfg.bodyDeliveryExpected, &cfg.bodyDeliveryDone],
         }
     }
 }
@@ -196,7 +200,7 @@ impl SourceConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct CrawlerConfig {
     /// Prefixed to the delivery id to name the rule, e.g. "DHL" or "Amazon". Per crawler, because it
     /// says which carrier the announcement came from; falls back to `ruleCreation.namePrefix`.
@@ -207,18 +211,63 @@ pub struct CrawlerConfig {
     pub deliveryIdentifier: String,
     /// Pattern of an announcement for the current day, containing two `{HH:MM}` placeholders, e.g.
     /// "heute zwischen {HH:MM} - {HH:MM} Uhr". Checked before `deliveryDateFuture`.
-    pub deliveryDateToday: Option<String>,
+    ///
+    /// All three date keys take one pattern or a list of them; the first one that matches counts.
+    #[serde(default, deserialize_with = "oneOrMany")]
+    pub deliveryDateToday: Vec<String>,
     /// Pattern of an announcement naming a day relative to the mail, containing a `{RelativeDay}`
     /// placeholder, e.g. "Ankunft {RelativeDay}". The delivery window is the whole of that day.
     /// Checked after `deliveryDateToday` and before `deliveryDateFuture`.
-    pub deliveryDateRelativeDay: Option<String>,
+    #[serde(default, deserialize_with = "oneOrMany")]
+    pub deliveryDateRelativeDay: Vec<String>,
     /// Pattern of an announcement for a later day, containing a `{DD.MM}` placeholder, e.g.
-    /// "am {Weekday}, den {DD.MM}". The delivery window is then the whole day.
-    pub deliveryDateFuture: Option<String>,
+    /// "am {Weekday}, den {DD.MM}", or only a `{Weekday}`, e.g. "Ankunft {Weekday}" - which is then
+    /// the next such day after the mail was sent. The delivery window is the whole day.
+    #[serde(default, deserialize_with = "oneOrMany")]
+    pub deliveryDateFuture: Vec<String>,
+
+    // ----- Block mode: one announcement per package, for mails that list several -----
+    /// Regex of one product line, capture group 1 is the product title, e.g. `(?m)^\* (.+)$`.
+    /// Setting it switches the crawler to block mode: the mail's plain text is cut at every delivery
+    /// id, and each piece is one package with its own window and products.
+    #[serde(default)]
+    pub productLine: Option<String>,
+    /// Regex of the quantity that follows a product line, capture group 1 is the number, e.g.
+    /// `Menge: (\d+)`. Without it, or if it does not match, every product counts once.
+    #[serde(default)]
+    pub quantityLine: Option<String>,
+    /// Regex that marks a block as "delivered" instead of announced, e.g. `\bzugestellt\b`.
+    #[serde(default)]
+    pub deliveredMarker: Option<String>,
+    /// The receiver line a block has to carry to count, e.g. "Patrick - Musterstadt". Blocks for other
+    /// people are skipped - they are not for this door. Dashes, whitespace and case are not compared.
+    /// Without it every block counts.
+    #[serde(default)]
+    pub receiver: Option<String>,
+}
+
+/// One string or a list of strings, for config keys that grew from one value to several.
+fn oneOrMany<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(value)) => vec![value],
+        Some(OneOrMany::Many(values)) => values,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ConfigFileFormat {
+    /// Version of the config file, raised by hand with every change. Shown on the main page, so a
+    /// glance tells whether the deployed config is the current one. Optional: a config without it
+    /// still starts, the page then says so.
+    #[serde(default)]
+    pub configVersion: Option<u32>,
     pub general: GeneralConfig,
     pub httpPort: u16,
     pub users: Vec<UserInfo>,
@@ -233,6 +282,7 @@ pub struct ConfigFileFormat {
 }
 
 pub struct ConfigStore {
+    pub configVersion: Option<u32>,
     pub general: GeneralConfig,
     pub httpPort: u16,
     /// Users of the web UI, by name - same as in the doorbell server.
@@ -302,6 +352,7 @@ impl ConfigStore {
         let users = config.users.into_iter().map(|u| (u.username.clone(), u)).collect();
 
         ConfigStore {
+            configVersion: config.configVersion,
             general: config.general,
             httpPort: config.httpPort,
             users,

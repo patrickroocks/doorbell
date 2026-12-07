@@ -1,6 +1,6 @@
 [package]
 name = "delivery2door"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -10,11 +10,11 @@ chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
 imap = { version = "3.0.0-alpha.15", features = ["native-tls"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "native-tls", "tokio1", "tokio1-native-tls"] }
-mailparse = "0.17"
+mailparse = "0.19"
 native-tls = "0.2"
 regex = "1"
 reqwest = { version = "0.13", features = ["json"] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 strum = "0.28"

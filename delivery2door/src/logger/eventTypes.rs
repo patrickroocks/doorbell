@@ -67,6 +67,8 @@ pub enum LogEventType {
     SourceFailed,
     #[strum(serialize = "sourceRescan", message = "Source re-scan requested")]
     SourceRescan,
+    #[strum(serialize = "recrawlAfterUpdate", message = "Today's items read again after an update")]
+    RecrawlAfterUpdate,
     // ------- User events (web UI) -------
     #[strum(serialize = "login", message = "Login")]
     Login,
@@ -74,6 +76,8 @@ pub enum LogEventType {
     LoginFailed,
     #[strum(serialize = "logout", message = "Logout")]
     Logout,
+    #[strum(serialize = "pollRequested", message = "Poll requested")]
+    PollRequested,
     // ------- Delivery events -------
     #[strum(serialize = "deliveryFound", message = "Delivery announced")]
     DeliveryFound,
@@ -83,11 +87,15 @@ pub enum LogEventType {
     DeliveryDone,
     #[strum(serialize = "deliveryNotUsable", message = "Delivery announcement not usable")]
     DeliveryNotUsable,
+    #[strum(serialize = "packageDelivered", message = "Package delivered")]
+    PackageDelivered,
     // ------- Doorbell events -------
     #[strum(serialize = "ruleCreated", message = "Door rule created")]
     RuleCreated,
     #[strum(serialize = "ruleUpdated", message = "Door rule updated")]
     RuleUpdated,
+    #[strum(serialize = "ruleDeleted", message = "Door rule deleted")]
+    RuleDeleted,
     #[strum(serialize = "ruleGone", message = "Door rule no longer exists")]
     RuleGone,
     #[strum(serialize = "ruleApiFailed", message = "Doorbell service could not be reached")]
@@ -102,17 +110,22 @@ pub enum LogEventType {
 impl LogEventType {
     pub fn source(&self) -> LogSource {
         match self {
-            LogEventType::ServiceStarted | LogEventType::LogsDeleted | LogEventType::SourceFailed | LogEventType::SourceRescan => {
-                LogSource::System
-            }
-            LogEventType::Login | LogEventType::LoginFailed | LogEventType::Logout => LogSource::User,
+            LogEventType::ServiceStarted
+            | LogEventType::LogsDeleted
+            | LogEventType::SourceFailed
+            | LogEventType::SourceRescan
+            | LogEventType::RecrawlAfterUpdate => LogSource::System,
+            LogEventType::Login | LogEventType::LoginFailed | LogEventType::Logout | LogEventType::PollRequested => LogSource::User,
             LogEventType::DeliveryFound
             | LogEventType::DeliveryWindowChanged
             | LogEventType::DeliveryDone
-            | LogEventType::DeliveryNotUsable => LogSource::Delivery,
-            LogEventType::RuleCreated | LogEventType::RuleUpdated | LogEventType::RuleGone | LogEventType::RuleApiFailed => {
-                LogSource::Doorbell
-            }
+            | LogEventType::DeliveryNotUsable
+            | LogEventType::PackageDelivered => LogSource::Delivery,
+            LogEventType::RuleCreated
+            | LogEventType::RuleUpdated
+            | LogEventType::RuleDeleted
+            | LogEventType::RuleGone
+            | LogEventType::RuleApiFailed => LogSource::Doorbell,
             LogEventType::NotificationSent | LogEventType::NotificationFailed => LogSource::Notification,
         }
     }

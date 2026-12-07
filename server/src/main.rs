@@ -9,7 +9,6 @@ mod logger;
 mod mqtt;
 mod ngrokUpdater;
 mod rules;
-mod secretConfig;
 mod util;
 
 // Usings from internal modules
@@ -49,9 +48,6 @@ async fn waitForSigterm() {
 #[derive(Parser)]
 #[command(version = AppInfo::VERSION, about = AppInfo::NAME, long_about = None)]
 struct Args {
-    /// Do not start ngrok updater
-    #[arg(long, short, default_value_t = false)]
-    without_ngrok: bool,
     /// Debug log level
     #[arg(long, short, default_value_t = false)]
     log_debug: bool,
@@ -64,17 +60,15 @@ struct Args {
 async fn main() -> std::process::ExitCode {
     // Parse command line arguments
     let args = Args::parse();
-    let useNgrok = !args.without_ngrok;
     let logDebug = args.log_debug;
 
     // Logger
     tracing_subscriber::fmt().with_max_level(if logDebug { tracing::Level::DEBUG } else { tracing::Level::INFO }).init();
 
     info!(
-        "Starting Doorbell HTTP Server v{}\n  log level: {}\n  using ngrok updater: {}\n  using config file: {}",
+        "Starting Doorbell HTTP Server v{}\n  log level: {}\n  using config file: {}",
         AppInfo::VERSION,
         if logDebug { "DEBUG" } else { "INFO" },
-        useNgrok,
         args.config
     );
 
@@ -86,14 +80,15 @@ async fn main() -> std::process::ExitCode {
 
     // Read config file
     let cfgStore = Arc::new(configStore::ConfigStore::new(args.config));
+    info!("Using ngrok updater: {}", cfgStore.ngrok.is_some());
 
-    // Optionally setup ngrok updater, spawn no-operation task if not used
+    // Optionally setup ngrok updater (enabled in the config), spawn no-operation task if not used
     let ngrokUpdaterTask = {
         let cancelNotifyClone = cancelNotify.clone();
         let cfgStoreClone = cfgStore.clone();
         tokio::spawn(async move {
-            if useNgrok {
-                let mut ngrokUpdater = ngrokUpdater::NgrokUpdater::new(cfgStoreClone, cancelNotifyClone);
+            if let Some(ngrokCfg) = cfgStoreClone.ngrok.clone() {
+                let mut ngrokUpdater = ngrokUpdater::NgrokUpdater::new(cfgStoreClone, ngrokCfg, cancelNotifyClone);
                 ngrokUpdater.run().await;
             } else {
                 cancelNotifyClone.notified().await;

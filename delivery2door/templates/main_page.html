@@ -31,7 +31,19 @@ creates a door rule in the doorbell service for the announced time span.
             <td>Doorbell service</td>
             <td>{{ doorbell_url }}</td>
         </tr>
+        <tr>
+            <td>Config version</td>
+            <td>{{ config_version }}</td>
+        </tr>
     </tbody>
 </table>
+
+{% if base.user_name.is_some() %}
+<div class="FunctionLine">
+    <form action="/pollNow" method="post">
+        <button class="Button">Poll mails now</button>
+    </form>
+</div>
+{% endif %}
 
 {% endblock %}

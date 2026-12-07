@@ -19,18 +19,18 @@ impl fmt::Display for DeliveryWindow {
     }
 }
 
-/// The date patterns of one crawler, compiled. Any of them may be absent; a crawler without a single
-/// one reports no window at all.
+/// The date patterns of one crawler, compiled. Each kind may have several patterns or none; a crawler
+/// without a single one reports no window at all.
 #[derive(Debug, Default)]
 pub struct DatePatterns {
-    pub today: Option<DatePattern>,
-    pub relativeDay: Option<DatePattern>,
-    pub future: Option<DatePattern>,
+    pub today: Vec<DatePattern>,
+    pub relativeDay: Vec<DatePattern>,
+    pub future: Vec<DatePattern>,
 }
 
 impl DatePatterns {
     pub fn isEmpty(&self) -> bool {
-        self.today.is_none() && self.relativeDay.is_none() && self.future.is_none()
+        self.today.is_empty() && self.relativeDay.is_empty() && self.future.is_empty()
     }
 }
 
@@ -71,20 +71,10 @@ pub fn findWindow(text: &str, patterns: &DatePatterns, rules: &WindowRules, sent
 fn findAnnouncedWindow(text: &str, patterns: &DatePatterns, rules: &WindowRules, sentAt: DateTime<Local>) -> Option<DeliveryWindow> {
     // Most precise first: two times of day beat a whole day, and a day named relative to the mail is
     // as precise as a date but cannot be misread as one.
-    if let Some(pattern) = patterns.today.as_ref()
-        && let Some(window) = findTodayWindow(text, pattern, rules, sentAt)
-    {
-        return Some(window);
-    }
-    if let Some(pattern) = patterns.relativeDay.as_ref()
-        && let Some(window) = findRelativeDayWindow(text, pattern, rules, sentAt)
-    {
-        return Some(window);
-    }
-    if let Some(pattern) = patterns.future.as_ref() {
-        return findFutureWindow(text, pattern, rules, sentAt);
-    }
-    None
+    let today = patterns.today.iter().find_map(|pattern| findTodayWindow(text, pattern, rules, sentAt));
+    let relativeDay = || patterns.relativeDay.iter().find_map(|pattern| findRelativeDayWindow(text, pattern, rules, sentAt));
+    let future = || patterns.future.iter().find_map(|pattern| findFutureWindow(text, pattern, rules, sentAt));
+    today.or_else(relativeDay).or_else(future)
 }
 
 /// Narrows a window to the hours the door may be opened in at all.
@@ -126,10 +116,7 @@ fn findRelativeDayWindow(text: &str, pattern: &DatePattern, rules: &WindowRules,
     let found = pattern.findIn(text)?;
     let offset = found.relativeDayOffset()?;
     let date = sentAt.date_naive().checked_add_signed(Duration::days(offset))?;
-    Some(DeliveryWindow {
-        from: toLocal(date, rules.fullDayStartHour, 0)?,
-        to: toLocal(date, rules.fullDayEndHour, 0)?,
-    })
+    fullDayWindow(date, rules)
 }
 
 /// "heute zwischen 13:45 - 15:15 Uhr" -> the two times on the day of writing, widened by the tolerance.
@@ -163,10 +150,17 @@ fn findTodayWindow(text: &str, pattern: &DatePattern, rules: &WindowRules, sentA
     })
 }
 
-/// Find a time window in the future, where we do not know the exact time yet
+/// Find a time window in the future, where we do not know the exact time yet.
+///
+/// The day comes from a `{DD.MM}` ("am Mittwoch, den 12.08." of DHL), or - if the pattern has none -
+/// from a `{Weekday}` alone ("Ankunft Mittwoch" of Amazon), which is the next such day after the send
+/// day, see `nextWeekday`.
 fn findFutureWindow(text: &str, pattern: &DatePattern, rules: &WindowRules, sentAt: DateTime<Local>) -> Option<DeliveryWindow> {
     let found = pattern.findIn(text)?;
-    let (day, month) = found.dayAndMonth()?;
+    let Some((day, month)) = found.dayAndMonth() else {
+        let date = nextWeekday(found.weekday()?, sentAt)?;
+        return fullDayWindow(date, rules);
+    };
     let date = inferDate(day, month, sentAt)?;
 
     if let Some(weekdayName) = found.weekday() {
@@ -183,10 +177,31 @@ fn findFutureWindow(text: &str, pattern: &DatePattern, rules: &WindowRules, sent
         }
     }
 
+    fullDayWindow(date, rules)
+}
+
+/// The assumed span of a day announced without a time. No tolerance is added, the span already
+/// covers the whole day.
+fn fullDayWindow(date: NaiveDate, rules: &WindowRules) -> Option<DeliveryWindow> {
     Some(DeliveryWindow {
         from: toLocal(date, rules.fullDayStartHour, 0)?,
         to: toLocal(date, rules.fullDayEndHour, 0)?,
     })
+}
+
+/// The date of the next named weekday after the send day, at most a week ahead.
+///
+/// The send day itself is never meant: for that day the mail says "heute". So a "Montag" written on a
+/// Monday is the Monday a week later.
+fn nextWeekday(weekdayName: &str, sentAt: DateTime<Local>) -> Option<NaiveDate> {
+    let target = WEEKDAY_NAMES.iter().position(|name| *name == weekdayName)? as i64;
+    let sentOn = sentAt.date_naive();
+    let sentWeekday = sentOn.weekday().num_days_from_monday() as i64;
+    let daysAhead = match (target - sentWeekday).rem_euclid(7) {
+        0 => 7,
+        days => days,
+    };
+    sentOn.checked_add_signed(Duration::days(daysAhead))
 }
 
 /// Infer date from day and month, get a "naive date", i.e., without time zone.
@@ -224,6 +239,8 @@ mod tests {
     // The Amazon patterns: a precise window for the day of writing, and a day named relative to it.
     const AMAZON_TODAY_PATTERN: &str = "Zustellung heute {HH:MM} - {HH:MM}";
     const AMAZON_RELATIVE_PATTERN: &str = "Ankunft {RelativeDay}";
+    // ... and a weekday without a date, from the order confirmation.
+    const AMAZON_WEEKDAY_PATTERN: &str = "Ankunft {Weekday}";
 
     /// Send time of the mails under test. 2026-08-11 is a Tuesday, so the "Mittwoch, den 12.08." of
     /// the real mail is consistent with it.
@@ -245,7 +262,7 @@ mod tests {
     }
 
     fn patternsOf(today: Option<&str>, relativeDay: Option<&str>, future: Option<&str>) -> DatePatterns {
-        let compile = |pattern: Option<&str>| pattern.map(|p| DatePattern::new(p).unwrap());
+        let compile = |pattern: Option<&str>| pattern.map(|p| DatePattern::new(p).unwrap()).into_iter().collect();
         DatePatterns {
             today: compile(today),
             relativeDay: compile(relativeDay),
@@ -261,7 +278,11 @@ mod tests {
 
     /// The same for an Amazon mail.
     fn amazonWindowOf(rawText: &str, sentAt: DateTime<Local>) -> Option<DeliveryWindow> {
-        let patterns = patternsOf(Some(AMAZON_TODAY_PATTERN), Some(AMAZON_RELATIVE_PATTERN), None);
+        let patterns = patternsOf(
+            Some(AMAZON_TODAY_PATTERN),
+            Some(AMAZON_RELATIVE_PATTERN),
+            Some(AMAZON_WEEKDAY_PATTERN),
+        );
         findWindow(&normalizeForParsing(rawText), &patterns, &testRules(), sentAt)
     }
 
@@ -450,7 +471,7 @@ mod tests {
     #[test]
     fn amazonTodayAnnouncementAddsToleranceOnBothSides() {
         // The "In Zustellung" mail of shipment-tracking@amazon.de, sent 2026-08-28 12:04.
-        let raw = "Zustellung heute 15:15 - 18:15\r\nPatrick \u{2013} M\u{fc}nchen";
+        let raw = "Zustellung heute 15:15 - 18:15\r\nPatrick \u{2013} Musterstadt";
         let sentAt = localTime(2026, 8, 28, 12, 4);
         let window = amazonWindowOf(raw, sentAt).expect("window has to be found");
         assert_eq!(window.from, localTime(2026, 8, 28, 13, 15));
@@ -462,7 +483,7 @@ mod tests {
     fn amazonArrivalTomorrowIsTheWholeNextDay() {
         // The "Versendet" mail of versandbestaetigung@amazon.de, sent 2026-08-27 14:23: the parcel
         // arrives the day *after* the mail was written, so the send time is what decides.
-        let raw = "Ankunft morgen\r\n\r\n\r\n\r\nPatrick \u{2013} M\u{fc}nchen\r\n\r\nBestellnr.\r\n305-3203050-2444367";
+        let raw = "Ankunft morgen\r\n\r\n\r\n\r\nPatrick \u{2013} Musterstadt\r\n\r\nBestellnr.\r\n302-5555555-5555555";
         let sentAt = localTime(2026, 8, 27, 14, 23);
         let window = amazonWindowOf(raw, sentAt).expect("window has to be found");
         assert_eq!(window.from, localTime(2026, 8, 28, 8, 0));
@@ -489,6 +510,37 @@ mod tests {
         let raw = "Ankunft heute\r\nZustellung heute 15:15 - 18:15";
         let window = amazonWindowOf(raw, localTime(2026, 8, 28, 12, 4)).expect("window has to be found");
         assert_eq!(window.from, localTime(2026, 8, 28, 13, 15));
+    }
+
+    #[test]
+    fn amazonArrivalOnAWeekdayIsTheNextSuchDay() {
+        // The order confirmation of bestellbestaetigung@amazon.de, sent Monday 2026-12-07 11:21.
+        let raw = "Ankunft Mittwoch\r\n\r\n\r\n\r\nPatrick \u{2013} Musterstadt\r\n\r\nBestellnr.\r\n302-3333333-3333333";
+        let window = amazonWindowOf(raw, localTime(2026, 12, 7, 11, 21)).expect("window has to be found");
+        assert_eq!(window.from, localTime(2026, 12, 9, 8, 0));
+        assert_eq!(window.to, localTime(2026, 12, 9, 20, 0));
+    }
+
+    #[test]
+    fn amazonArrivalOnAWeekdayCrossesTheWeekAndTheYear() {
+        // Thursday 2026-12-31: "Dienstag" is the 5th of January.
+        let window = amazonWindowOf("Ankunft Dienstag", localTime(2026, 12, 31, 9, 0)).expect("window has to be found");
+        assert_eq!(window.from, localTime(2027, 1, 5, 8, 0));
+    }
+
+    #[test]
+    fn amazonArrivalOnTheSendWeekdayIsAWeekLater() {
+        // For the send day itself the mail would say "heute".
+        let window = amazonWindowOf("Ankunft Montag", localTime(2026, 12, 7, 11, 21)).expect("window has to be found");
+        assert_eq!(window.from, localTime(2026, 12, 14, 8, 0));
+    }
+
+    #[test]
+    fn amazonRelativeDayWinsOverTheWeekdayPattern() {
+        // "Ankunft morgen" must not be taken for a weekday, and the two patterns never compete -
+        // but the relative day is checked first anyway.
+        let window = amazonWindowOf("Ankunft morgen", localTime(2026, 12, 7, 11, 21)).expect("window has to be found");
+        assert_eq!(window.from, localTime(2026, 12, 8, 8, 0));
     }
 
     #[test]

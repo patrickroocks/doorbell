@@ -1,4 +1,5 @@
 use crate::configStore::{MailSecurity, MailSinkConfig};
+use crate::notifications::notifier::DeliveryEvent;
 use crate::notifications::sink::{NotificationSink, SendFuture, SinkError};
 use crate::notifications::template::{NotificationValues, render};
 
@@ -43,9 +44,13 @@ impl MailSink {
     }
 
     /// Builds the mail from the templates and the values of this notification.
-    fn buildMessage(&self, values: &NotificationValues) -> Result<Message, SinkError> {
+    fn buildMessage(&self, event: DeliveryEvent, values: &NotificationValues) -> Result<Message, SinkError> {
         let subject = render(&self.cfg.subject, values).map_err(|e| SinkError::Message(format!("subject: {}", e)))?;
-        let body = render(&self.cfg.body, values).map_err(|e| SinkError::Message(format!("body: {}", e)))?;
+        let bodyTemplate = match event {
+            DeliveryEvent::RuleCreated | DeliveryEvent::RuleMoved => &self.cfg.bodyDeliveryExpected,
+            DeliveryEvent::RuleDeleted => &self.cfg.bodyDeliveryDone,
+        };
+        let body = render(bodyTemplate, values).map_err(|e| SinkError::Message(format!("body: {}", e)))?;
 
         Message::builder()
             .from(self.cfg.from.parse().map_err(|e| SinkError::Message(format!("from \"{}\": {}", self.cfg.from, e)))?)
@@ -63,8 +68,8 @@ impl NotificationSink for MailSink {
         &self.cfg.name
     }
 
-    fn send(&self, values: &NotificationValues) -> SendFuture<'_> {
-        let message = self.buildMessage(values);
+    fn send(&self, event: DeliveryEvent, values: &NotificationValues) -> SendFuture<'_> {
+        let message = self.buildMessage(event, values);
         Box::pin(async move {
             let message = message?;
             self.transport.send(message).await.map_err(|e| SinkError::Send(e.to_string()))?;

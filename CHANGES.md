@@ -1,5 +1,15 @@
 # Changelog
 
+### Server version 0.3.2, 2026-12-07
+
+- The ngrok config moved to config file
+- More details for login attempts in the logging server
+
+### Delivery2Door version 0.1.1, 2026-12-07
+
+- Tracking of deliveries which are split into multiple packages
+- Deleting rules on order completion mails
+
 ### Device version 0.3.1, 2026-11-10
 
 - Reboot via three buttons tries next WiFi in list on next start
@@ -36,6 +46,7 @@
 
 ### Delivery2Door version 0.1.0, 2026-10-18
 
+- Initial version of the Delivery2Door service
 - Crawls mail for delivery announcements and creates auto-buzz rules in the relevant time span
 - This service is entirely vibe-coded
 

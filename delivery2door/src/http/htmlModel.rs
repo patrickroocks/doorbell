@@ -1,5 +1,6 @@
 use crate::common::AppInfo;
-use crate::deliveries::announcementStore::{AnnouncementState, DeliveryAnnouncement};
+use crate::deliveries::announcementStore::{AnnouncementState, DeliveryAnnouncement, PackageProduct};
+use crate::deliveries::packagePlanner::packageLabel;
 use crate::deliveries::processedItemStore::ProcessedItem;
 use crate::logger::eventTypes::{LogEvent, LogSource};
 
@@ -58,6 +59,7 @@ struct MainPageModel<'a> {
     done_deliveries: usize,
     processed_count: u32,
     doorbell_url: String,
+    config_version: String,
 }
 
 // One row of the log table, pre-formatted for display.
@@ -84,13 +86,17 @@ struct ServiceLogModel<'a> {
     row_count: usize,
 }
 
-// One row of the deliveries table.
+// One row of the deliveries table: one package.
 struct DeliveryDisplayRow {
     delivery_id: String,
+    /// e.g. "3 (1 delivered)", empty for a delivery without products.
+    products: String,
+    /// The product titles, one per line, for the tooltip.
+    product_titles: String,
     window: String,
     state: String,
     active: bool,
-    rule_id: i64,
+    rule_id: String,
     source_name: String,
     crawler_name: String,
     first_seen: String,
@@ -189,6 +195,7 @@ impl HtmlModel {
         doneDeliveries: usize,
         processedCount: u32,
         doorbellUrl: String,
+        configVersion: Option<u32>,
     ) -> axum::response::Html<String> {
         self.setPageTitle("Main Page");
         let model = MainPageModel {
@@ -201,6 +208,10 @@ impl HtmlModel {
             done_deliveries: doneDeliveries,
             processed_count: processedCount,
             doorbell_url: doorbellUrl,
+            config_version: match configVersion {
+                Some(version) => version.to_string(),
+                None => "not set".to_string(),
+            },
         };
         self.renderedOutput = Some(model.render().unwrap_or_default());
         self.getRenderedOutput()
@@ -244,14 +255,27 @@ impl HtmlModel {
         sourceNames: Vec<String>,
     ) -> axum::response::Html<String> {
         self.setPageTitle("Deliveries");
+        // The package number only shows when a delivery has more than one package.
+        let mut packageCounts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for a in &announcements {
+            *packageCounts.entry(a.deliveryId.clone()).or_default() += 1;
+        }
         let deliveries: Vec<DeliveryDisplayRow> = announcements
             .into_iter()
             .map(|a| DeliveryDisplayRow {
-                delivery_id: a.deliveryId,
+                delivery_id: packageLabel(&a.deliveryId, a.packageNo, packageCounts[&a.deliveryId]),
+                products: productSummary(&a.products),
+                product_titles: a
+                    .products
+                    .iter()
+                    .map(|p| format!("{}{} x {}", if p.delivered { "\u{2713} " } else { "" }, p.quantity, p.title))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 window: a.window.to_string(),
                 state: a.state.to_string(),
                 active: a.state == AnnouncementState::Active,
-                rule_id: a.ruleId,
+                // A delivery whose rule could not be created, e.g. while the doorbell service is down.
+                rule_id: a.ruleId.map_or_else(|| "<none>".to_string(), |id| id.to_string()),
                 source_name: a.sourceName,
                 crawler_name: a.crawlerName,
                 first_seen: a.firstSeen.format(TIME_FORMAT).to_string(),
@@ -304,5 +328,18 @@ pub fn formatUtc(time: Option<DateTime<Utc>>) -> String {
     match time {
         Some(t) => t.with_timezone(&Local).format(TIME_FORMAT).to_string(),
         None => "Unknown".to_string(),
+    }
+}
+
+/// "3", or "3 (1 delivered)" - empty for a delivery that is not split into products.
+fn productSummary(products: &[PackageProduct]) -> String {
+    if products.is_empty() {
+        return String::new();
+    }
+    let delivered = products.iter().filter(|p| p.delivered).count();
+    if delivered == 0 {
+        products.len().to_string()
+    } else {
+        format!("{} ({} delivered)", products.len(), delivered)
     }
 }

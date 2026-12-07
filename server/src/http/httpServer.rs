@@ -14,7 +14,8 @@ use crate::util::time::formatLocal;
 
 use axum::{
     Json, Router,
-    extract::{Form, Query, State},
+    extract::{ConnectInfo, Form, Query, State},
+    http::HeaderMap,
     response::{
         Html, IntoResponse, Redirect,
         sse::{Event, Sse},
@@ -25,6 +26,7 @@ use chrono::{DateTime, Local, Timelike, Utc};
 use futures::stream::{self, Stream, StreamExt};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::{Mutex, mpsc};
@@ -464,6 +466,8 @@ impl HttpServer {
     async fn handleLogin(
         State(state): State<Arc<Mutex<HttpState>>>,
         cookies: Cookies,
+        ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        headers: HeaderMap,
         Form(form): Form<LoginForm>,
     ) -> axum::response::Response {
         let state = state.lock().await;
@@ -474,17 +478,27 @@ impl HttpServer {
             false
         };
 
+        let clientIp = Self::clientIp(peer, &headers);
+
         if loginSuccess {
-            info!("Login successful for user: {}", form.username);
+            info!("Login successful for user: {} from {}", form.username, clientIp);
             let mut accessor = state.sessionManager.createSessionAndGetAccessor(&cookies).await;
             let session = accessor.currentSession().unwrap();
             session.user = form.username.clone();
             session.lastSuccessMessage = Some("Login successful".to_string());
             accessor.save().await;
-            Self::logUserEvent(&state, LogEventType::Login, &form.username).await;
+            let details = format!("user: {}, ip: {}", form.username, clientIp);
+            state.logTx.send(LogEvent::new(LogEventType::Login, details)).await.unwrap_or_default();
             Redirect::to("/").into_response()
         } else {
-            Self::logUserEvent(&state, LogEventType::LoginFailed, &form.username).await;
+            // To see if parts of the password are known to attackers.
+            let passwordDisplay = format!(
+                "{}{}",
+                form.password.chars().take(4).collect::<String>(),
+                "*".repeat(form.password.len().saturating_sub(4))
+            );
+            let details = format!("user: {}, ip: {}, password: '{}'", form.username, clientIp, passwordDisplay);
+            state.logTx.send(LogEvent::new(LogEventType::LoginFailed, details)).await.unwrap_or_default();
             Redirect::to("/login?failed=1").into_response()
         }
     }
@@ -617,6 +631,25 @@ impl HttpServer {
             return axum::http::StatusCode::UNAUTHORIZED.into_response();
         }
         Redirect::to("/login").into_response()
+    }
+
+    // IP address of the client for the server log. Requests through the ngrok tunnel come from the
+    // local ngrok agent, the real client is then in "X-Forwarded-For" (its last entry is the one
+    // ngrok added, earlier ones could be sent by the client itself). The header is only trusted
+    // from localhost, otherwise any client in the LAN could fake its address with it.
+    fn clientIp(peer: SocketAddr, headers: &HeaderMap) -> String {
+        // The listener binds to [::], so IPv4 clients arrive as "::ffff:a.b.c.d".
+        let peerIp = peer.ip().to_canonical();
+        let forwarded = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .map(|ip| ip.trim())
+            .filter(|ip| !ip.is_empty());
+        match forwarded {
+            Some(forwardedIp) if peerIp.is_loopback() => format!("{} (via tunnel)", forwardedIp),
+            _ => peerIp.to_string(),
+        }
     }
 
     // Records a user event in the server log, storing the acting user as details.
@@ -925,5 +958,36 @@ impl HttpServer {
         // Prepend initial event
         let combined = stream::once(async move { Ok(Event::default().data(initialValue)) }).chain(updates);
         Sse::new(combined)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headersWithForwarded(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn clientIpIsThePeerWithoutForwardedHeader() {
+        let peer: SocketAddr = "[::ffff:192.168.178.20]:51000".parse().unwrap();
+        assert_eq!(HttpServer::clientIp(peer, &HeaderMap::new()), "192.168.178.20");
+    }
+
+    #[test]
+    fn clientIpTakesTheLastForwardedEntryFromTheLocalTunnel() {
+        let peer: SocketAddr = "[::1]:51000".parse().unwrap();
+        let headers = headersWithForwarded("6.6.6.6, 203.0.113.7");
+        assert_eq!(HttpServer::clientIp(peer, &headers), "203.0.113.7 (via tunnel)");
+    }
+
+    #[test]
+    fn clientIpIgnoresForwardedHeaderFromTheLan() {
+        let peer: SocketAddr = "[::ffff:192.168.178.20]:51000".parse().unwrap();
+        let headers = headersWithForwarded("203.0.113.7");
+        assert_eq!(HttpServer::clientIp(peer, &headers), "192.168.178.20");
     }
 }

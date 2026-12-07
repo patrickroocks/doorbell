@@ -50,6 +50,15 @@ pub mod AppInfo {
     pub fn getBuildTimeInfo() -> String {
         format!("Build time: {}", BUILD_TIMESTAMP)
     }
+
+    /// What decides how an item is crawled: the binary and the config it runs with. When this
+    /// changes, the items of today are read again, see `ProcessedItemStore::forgetRecentAfterNewBuild`.
+    pub fn crawlerBuild(configVersion: Option<u32>) -> String {
+        match configVersion {
+            Some(version) => format!("{} built {}, config version {}", VERSION, BUILD_TIMESTAMP, version),
+            None => format!("{} built {}, no config version", VERSION, BUILD_TIMESTAMP),
+        }
+    }
 }
 
 // ------------- Crawled item -------------
@@ -82,6 +91,12 @@ pub struct CrawlItem {
     /// The document's parts decoded to text (quoted-printable, base64, ...). Long links in HTML
     /// mails are soft-wrapped in the raw source, so a delivery id is often only complete here.
     pub decodedTexts: Vec<String>,
+    /// The plain text version of the document, if it has one - the `text/plain` part of a mail.
+    ///
+    /// A crawler that reads the document block by block (Amazon: one block per package) uses only
+    /// this: it is linear, small and free of markup, while the HTML part puts tables, spans and
+    /// invisible characters between the words.
+    pub plainText: Option<String>,
 }
 
 impl CrawlItem {
@@ -89,8 +104,8 @@ impl CrawlItem {
     ///
     /// The decoded parts are the authoritative content whenever the document could be parsed - the
     /// raw source is only searched as a fallback. Searching both would report artifacts of the
-    /// transfer encoding as findings: a link reads `piececode=3D357820075428` in the raw source,
-    /// where `=3D` is an encoded "=", so the raw text yields the delivery id `3D357820075428`.
+    /// transfer encoding as findings: a link reads `piececode=3D123456789012` in the raw source,
+    /// where `=3D` is an encoded "=", so the raw text yields the delivery id `3D123456789012`.
     pub fn searchTexts(&self) -> impl Iterator<Item = &str> {
         if self.decodedTexts.is_empty() {
             Box::new(std::iter::once(self.rawText.as_str())) as Box<dyn Iterator<Item = &str>>

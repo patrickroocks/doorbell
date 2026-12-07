@@ -1,11 +1,26 @@
 use crate::common::CrawlItem;
 use crate::crawlers::deliveryWindow::DeliveryWindow;
 
+/// One product of a package, as a mail lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Product {
+    /// The title with whitespace runs collapsed - the identity of the product within an order.
+    pub title: String,
+    pub quantity: u32,
+}
+
 /// One announced delivery: what is coming and when.
+#[derive(Debug)]
 pub struct DeliveryAnnouncement {
     pub deliveryId: String,
-    /// `None` if the crawler has no date patterns configured or none of them matched.
+    /// `None` if the crawler has no date patterns configured or none of them matched - and for a
+    /// delivered package.
     pub window: Option<DeliveryWindow>,
+    /// What the package contains. Only a crawler in block mode knows this; empty for the others,
+    /// whose delivery id already is the package (a DHL piececode).
+    pub products: Vec<Product>,
+    /// The block reports the package as delivered instead of announcing it.
+    pub delivered: bool,
 }
 
 /// Extracts delivery announcements out of a fetched document.

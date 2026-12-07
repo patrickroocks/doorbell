@@ -13,14 +13,17 @@ use chrono::{DateTime, Duration as ChronoDuration, Local};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing::{debug, error, info};
 
-/// When the poll service last ran and when it runs next, shared with the HTTP layer.
+/// When the poll service last ran and when it runs next, shared with the HTTP layer - which can
+/// also ask for a poll right now.
 ///
-/// Read-only for everybody but the poll service itself, and cheaply cloneable.
+/// The times are read-only for everybody but the poll service itself. Cheaply cloneable.
 #[derive(Clone)]
 pub struct PollStatus {
     inner: Arc<Mutex<PollTimes>>,
+    pollNow: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -33,7 +36,20 @@ impl PollStatus {
     pub fn new() -> Self {
         PollStatus {
             inner: Arc::new(Mutex::new(PollTimes::default())),
+            pollNow: Arc::new(Notify::new()),
         }
+    }
+
+    /// Asks the poll service for a poll cycle now instead of at the next interval.
+    ///
+    /// A request during a running cycle is kept and starts one more cycle right after it, so a mail
+    /// that arrived meanwhile is not left waiting a whole interval. Several requests collapse into one.
+    pub fn requestPollNow(&self) {
+        self.pollNow.notify_one();
+    }
+
+    async fn pollNowRequested(&self) {
+        self.pollNow.notified().await;
     }
 
     pub fn lastPoll(&self) -> Option<DateTime<Local>> {
@@ -122,6 +138,9 @@ impl PollService {
                     break;
                 }
                 _ = tokio::time::sleep(self.queryInterval) => {}
+                _ = self.pollStatus.pollNowRequested() => {
+                    info!("PollService: poll requested from the web UI");
+                }
             }
         }
     }
@@ -167,15 +186,21 @@ impl PollService {
                         continue;
                     }
                     for announcement in &announcements {
-                        let window = match &announcement.window {
-                            Some(window) => window.to_string(),
-                            None => "unknown".to_string(),
+                        let window = match (&announcement.window, announcement.delivered) {
+                            (_, true) => "delivered".to_string(),
+                            (Some(window), false) => window.to_string(),
+                            (None, false) => "unknown".to_string(),
+                        };
+                        let products = match announcement.products.len() {
+                            0 => String::new(),
+                            count => format!(", {} product(s)", count),
                         };
                         info!(
-                            "  delivery id {}  (crawler {}, window {}, {})",
+                            "  delivery id {}  (crawler {}, window {}{}, {})",
                             announcement.deliveryId,
                             crawler.name(),
                             window,
+                            products,
                             item.description
                         );
                         deliveryCount += 1;
@@ -189,9 +214,15 @@ impl PollService {
                         crawlerName: crawler.name(),
                         namePrefix: crawler.namePrefix(),
                         itemDescription: &item.description,
+                        sentAt: item.sentAt,
                     };
                     self.reconciler.handleAnnouncements(&origin, &announcements, Local::now()).await;
-                    deliveryIds.extend(announcements.into_iter().map(|a| a.deliveryId));
+                    // An order split into packages reports its number once per package.
+                    for announcement in announcements {
+                        if !deliveryIds.contains(&announcement.deliveryId) {
+                            deliveryIds.push(announcement.deliveryId);
+                        }
+                    }
                 }
 
                 if deliveryIds.is_empty() {

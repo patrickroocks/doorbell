@@ -153,8 +153,10 @@ fn fetchMailsBlocking(sourceName: &str, cfg: &MailSourceConfig, processedItems: 
         .map_err(|e| SourceError::Fetch(format!("fetch of {} mail(s): {}", newUids.len(), e)))?;
 
     let mut items: Vec<CrawlItem> = fetches.iter().filter_map(|fetched| toCrawlItem(cfg, fetched)).collect();
-    // Oldest first, so a later mail about the same delivery overrides an earlier one.
-    items.sort_by_key(|item| item.sequence);
+    // Oldest first, so a later mail about the same delivery overrides an earlier one. By send time
+    // and not by UID: a mail moved into the folder gets its UID when it is moved, so a "delivered"
+    // mail moved before the order confirmation would otherwise be read before it.
+    items.sort_by_key(|item| (item.sentAt, item.sequence));
 
     // Everything that was skipped as known plus everything that could really be read.
     let mut settled = alreadyProcessed;
@@ -275,19 +277,20 @@ fn toCrawlItem(cfg: &MailSourceConfig, fetched: &Fetch<'_>) -> Option<CrawlItem>
     // and a delivery id is ASCII anyway - so a lossy conversion loses nothing that matters.
     let rawText = String::from_utf8_lossy(rawBytes).to_string();
 
-    let (description, decodedTexts, sentAt) = match mailparse::parse_mail(rawBytes) {
+    let (description, decodedTexts, plainText, sentAt) = match mailparse::parse_mail(rawBytes) {
         Ok(parsed) => {
             let subject = parsed.headers.get_first_value("Subject").unwrap_or_else(|| "(no subject)".to_string());
             let from = parsed.headers.get_first_value("From").unwrap_or_else(|| "(no sender)".to_string());
             let mut texts = Vec::new();
-            collectDecodedTexts(&parsed, &mut texts);
-            (format!("{} / {}", subject, from), texts, sentAtOf(&parsed, uid))
+            let mut plainText = None;
+            collectDecodedTexts(&parsed, &mut texts, &mut plainText);
+            (format!("{} / {}", subject, from), texts, plainText, sentAtOf(&parsed, uid))
         }
         Err(e) => {
             // The raw source is still searchable, so a mail that cannot be parsed is kept. Its Date
             // header is out of reach as well, so the fetch time has to do.
             warn!("Could not parse mail uid {} in {}: {}", uid, cfg.restrictToFolder, e);
-            (format!("(unparsable mail, uid {})", uid), Vec::new(), Local::now())
+            (format!("(unparsable mail, uid {})", uid), Vec::new(), None, Local::now())
         }
     };
 
@@ -307,6 +310,7 @@ fn toCrawlItem(cfg: &MailSourceConfig, fetched: &Fetch<'_>) -> Option<CrawlItem>
         sentAt,
         rawText,
         decodedTexts,
+        plainText,
     })
 }
 
@@ -334,20 +338,25 @@ fn dateHeaderOf(parsed: &ParsedMail<'_>) -> Option<DateTime<Local>> {
     Some(DateTime::from_timestamp(seconds, 0)?.with_timezone(&Local))
 }
 
-/// Collects the decoded text of every part of a mail, walking multipart containers recursively.
+/// Collects the decoded text of every part of a mail, walking multipart containers recursively, and
+/// remembers the first `text/plain` part on its own.
 ///
 /// This is what un-breaks the tracking links of HTML mails: quoted-printable soft line breaks may
 /// split a delivery id in the middle, and only the decoded part has it in one piece.
-fn collectDecodedTexts(part: &ParsedMail<'_>, texts: &mut Vec<String>) {
+fn collectDecodedTexts(part: &ParsedMail<'_>, texts: &mut Vec<String>, plainText: &mut Option<String>) {
     if part.subparts.is_empty() {
         if let Ok(body) = part.get_body()
             && !body.is_empty()
         {
+            // An attachment can be text/plain as well; the mail's own text is the first one.
+            if plainText.is_none() && part.ctype.mimetype.eq_ignore_ascii_case("text/plain") {
+                *plainText = Some(body.clone());
+            }
             texts.push(body);
         }
     } else {
         for subpart in &part.subparts {
-            collectDecodedTexts(subpart, texts);
+            collectDecodedTexts(subpart, texts, plainText);
         }
     }
 }

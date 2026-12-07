@@ -20,14 +20,14 @@ use deliveries::processedItemStore::ProcessedItemStore;
 use deliveries::reconciler::Reconciler;
 use doorbell::ruleApiClient::RuleApiClient;
 use http::httpServer::HttpServer;
-use logger::eventTypes::LogEvent;
+use logger::eventTypes::{LogEvent, LogEventType};
 use logger::loggerService::LoggerService;
 use notifications::notifier::Notifier;
 use pollService::{PollService, PollStatus};
 use util::notifyWithState::NotifyWithState;
 
 // Usings from external crates
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use clap::Parser;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
@@ -88,6 +88,27 @@ async fn main() -> std::process::ExitCode {
 
     // Remembers every item a source has already delivered, so nothing is fetched or parsed twice.
     let processedItems = ProcessedItemStore::new();
+
+    // A new build or config may find what the previous one missed, so today's items are read again
+    // by the first poll. Harmless if nothing changed in the crawling: known deliveries stay as they are.
+    let crawlerBuild = AppInfo::crawlerBuild(cfgStore.configVersion);
+    let midnight = serviceStartTime.date_naive().and_time(chrono::NaiveTime::MIN);
+    let startOfToday = Local.from_local_datetime(&midnight).earliest().unwrap_or(serviceStartTime);
+    if let Some(recrawl) = processedItems.forgetRecentAfterNewBuild(&crawlerBuild, startOfToday) {
+        let sources = if recrawl.sources.is_empty() {
+            "none".to_string()
+        } else {
+            recrawl.sources.join(", ")
+        };
+        let details = format!(
+            "{} item(s) of today forgotten, source(s): {} (previous: {}, now: {})",
+            recrawl.forgottenItems,
+            sources,
+            recrawl.previousBuild.as_deref().unwrap_or("unknown"),
+            crawlerBuild
+        );
+        logTx.send(LogEvent::new(LogEventType::RecrawlAfterUpdate, details)).await.unwrap_or_default();
+    }
 
     // Maps delivery ids to the rules that cover them in the doorbell service.
     let announcements = AnnouncementStore::new();

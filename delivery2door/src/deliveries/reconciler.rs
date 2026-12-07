@@ -2,6 +2,7 @@ use crate::configStore::RuleCreationConfig;
 use crate::crawlers::crawler::DeliveryAnnouncement as FoundAnnouncement;
 use crate::crawlers::deliveryWindow::DeliveryWindow;
 use crate::deliveries::announcementStore::{AnnouncementState, AnnouncementStore, DeliveryAnnouncement};
+use crate::deliveries::packagePlanner::{BlockOrigin, PackagePlan, RuleAction, packageLabel, planAnnouncement, planDelivery};
 use crate::deliveries::ruleMapper::ruleSpecForWindow;
 use crate::doorbell::ruleApiClient::{ApiError, RuleApiClient};
 use crate::logger::eventTypes::{LogEvent, LogEventType};
@@ -25,6 +26,13 @@ what keeps this idempotent - without it, every poll cycle would send the same ru
 A delivery whose window has passed becomes `Done` and is never turned into a rule again. That is what
 makes an old mail harmless: the doorbell deletes such a rule immediately anyway (`deleteAtEnd`), and
 after a restart every mail looks new.
+
+A delivery whose rule could not be created - the doorbell service was down - is stored all the same,
+without a rule id, so it is visible in the web UI. The next mail about it tries again.
+
+A crawler in block mode (Amazon) reports packages with their products instead. What a block means for
+the packages of an order is decided by the `packagePlanner`; this only carries the plan out: one rule
+per package, moved, renamed and deleted as the mails say.
 */
 /// Where an announcement came from, and what the rule it produces is named after.
 pub struct AnnouncementOrigin<'a> {
@@ -34,6 +42,9 @@ pub struct AnnouncementOrigin<'a> {
     pub namePrefix: &'a str,
     /// The item the announcement was found in, for the log.
     pub itemDescription: &'a str,
+    /// When the item was written. A package remembers it, so an older mail read again cannot undo
+    /// what a newer one said.
+    pub sentAt: DateTime<Local>,
 }
 
 pub struct Reconciler {
@@ -69,7 +80,20 @@ impl Reconciler {
     /// which is what a postponed delivery needs, even though its window may be wider.
     pub async fn handleAnnouncements(&self, origin: &AnnouncementOrigin<'_>, announcements: &[FoundAnnouncement], now: DateTime<Local>) {
         for announcement in announcements {
-            self.handleOne(origin, announcement, now).await;
+            if announcement.products.is_empty() {
+                self.handleOne(origin, announcement, now).await;
+            } else {
+                self.handlePackage(origin, announcement, now).await;
+            }
+        }
+    }
+
+    /// The rule name prefix: from the crawler, so an Amazon parcel is not named after DHL.
+    fn namePrefixOf<'a>(&'a self, origin: &AnnouncementOrigin<'a>) -> &'a str {
+        if origin.namePrefix.trim().is_empty() {
+            self.ruleCreation.namePrefix.as_str()
+        } else {
+            origin.namePrefix
         }
     }
 
@@ -81,15 +105,25 @@ impl Reconciler {
             return;
         };
 
-        let known = self.store.get(deliveryId);
+        // A delivery id that is tracked by its packages (an order) is not one package without products.
+        if self.store.packagesOf(deliveryId).iter().any(|package| !package.products.is_empty()) {
+            debug!(
+                "Delivery {} is tracked by its packages, ignoring an announcement without products",
+                deliveryId
+            );
+            return;
+        }
+
+        let known = self.store.get(deliveryId, 1);
         match &known {
             // The delivery is over. Its mails stay in the folder, and they must never bring it back.
             Some(entry) if entry.state == AnnouncementState::Done => {
                 debug!("Delivery {} is already done, ignoring the announcement", deliveryId);
                 return;
             }
-            // Exactly what the doorbell service already knows.
-            Some(entry) if entry.window == *window => {
+            // Exactly what the doorbell service already knows. Without a rule it knows nothing, so that
+            // case goes on and tries to create one.
+            Some(entry) if entry.ruleId.is_some() && entry.window == *window => {
                 debug!("Delivery {} is unchanged, no call to the doorbell service", deliveryId);
                 return;
             }
@@ -98,12 +132,7 @@ impl Reconciler {
 
         // A window that has already ended is not worth a rule. Reached after a restart, when every
         // mail looks new again.
-        // The prefix comes from the crawler, so an Amazon parcel is not named after DHL.
-        let namePrefix = if origin.namePrefix.trim().is_empty() {
-            self.ruleCreation.namePrefix.as_str()
-        } else {
-            origin.namePrefix
-        };
+        let namePrefix = self.namePrefixOf(origin);
         let spec = match ruleSpecForWindow(deliveryId, namePrefix, window, &self.ruleCreation, now) {
             Ok(spec) => spec,
             Err(e) => {
@@ -115,23 +144,31 @@ impl Reconciler {
                 .await;
                 // If it was tracked, it is over now - otherwise it is not tracked at all.
                 if known.is_some() {
-                    self.store.markDone(deliveryId, now);
+                    self.store.setState(deliveryId, 1, AnnouncementState::Done, now);
                 }
                 return;
             }
         };
 
-        match known {
-            Some(entry) => self.updateRuleFor(&entry, namePrefix, window, &spec, now).await,
-            None => self.createRuleFor(origin, namePrefix, deliveryId, window, &spec, now).await,
+        match &known {
+            Some(entry) => match entry.ruleId {
+                Some(ruleId) => self.updateRuleFor(entry, ruleId, namePrefix, window, &spec, now).await,
+                None => self.createRuleFor(origin, Some(entry), namePrefix, deliveryId, window, &spec, now).await,
+            },
+            None => self.createRuleFor(origin, None, namePrefix, deliveryId, window, &spec, now).await,
         }
     }
 
-    /// First mail about this delivery: create the rule and remember which one it is.
+    /// First mail about this delivery, or one about a delivery still without a rule (`previous`):
+    /// create the rule and remember which one it is.
+    ///
+    /// The delivery is stored even if the doorbell service cannot be reached - without a rule id, so
+    /// the web UI shows it and the next mail about it tries again.
     #[allow(clippy::too_many_arguments)]
     async fn createRuleFor(
         &self,
         origin: &AnnouncementOrigin<'_>,
+        previous: Option<&DeliveryAnnouncement>,
         // Which carrier the rule is named after, already resolved against the fallback.
         carrier: &str,
         deliveryId: &str,
@@ -139,24 +176,32 @@ impl Reconciler {
         spec: &crate::doorbell::ruleApiClient::RuleSpec,
         now: DateTime<Local>,
     ) {
-        self.logEvent(
-            LogEventType::DeliveryFound,
-            format!("Delivery {} for {} ({})", deliveryId, window, origin.itemDescription),
-        )
-        .await;
+        // A retry is not a new announcement.
+        if previous.is_none() {
+            self.logEvent(
+                LogEventType::DeliveryFound,
+                format!("Delivery {} for {} ({})", deliveryId, window, origin.itemDescription),
+            )
+            .await;
+        }
 
-        match self.client.createRule(spec).await {
+        let created = self.client.createRule(spec).await;
+        self.store.upsert(&DeliveryAnnouncement {
+            deliveryId: deliveryId.to_string(),
+            packageNo: 1,
+            sourceName: origin.sourceName.to_string(),
+            crawlerName: origin.crawlerName.to_string(),
+            ruleId: created.as_ref().ok().copied(),
+            window: window.clone(),
+            state: AnnouncementState::Active,
+            products: Vec::new(),
+            firstSeen: previous.map_or(now, |entry| entry.firstSeen),
+            lastUpdated: now,
+            announcedAt: origin.sentAt,
+        });
+
+        match created {
             Ok(ruleId) => {
-                self.store.upsert(&DeliveryAnnouncement {
-                    deliveryId: deliveryId.to_string(),
-                    sourceName: origin.sourceName.to_string(),
-                    crawlerName: origin.crawlerName.to_string(),
-                    ruleId,
-                    window: window.clone(),
-                    state: AnnouncementState::Active,
-                    firstSeen: now,
-                    lastUpdated: now,
-                });
                 info!("Delivery {}: created doorbell rule {} for {}", deliveryId, ruleId, window);
                 self.logEvent(
                     LogEventType::RuleCreated,
@@ -176,14 +221,14 @@ impl Reconciler {
                         ruleName: &spec.name,
                         window,
                         previousWindow: None,
+                        remainingRules: None,
                     })
                     .await;
             }
             Err(e) => {
-                // Nothing is stored, so the next cycle tries again - but the mail is already recorded
-                // as processed, so the retry only happens if the mail is seen again. Announcements are
-                // therefore retried on the next *new* mail; a doorbell outage of minutes is covered by
-                // the poll interval, a longer one needs a re-scan.
+                // Stored without a rule id. The mail is already recorded as processed, so the retry
+                // happens with the next *new* mail about this delivery - or after an update, which
+                // reads the mails of the day again. A longer outage needs a re-scan.
                 error!("Delivery {}: could not create the doorbell rule: {}", deliveryId, e);
                 self.logEvent(
                     LogEventType::RuleApiFailed,
@@ -194,21 +239,22 @@ impl Reconciler {
         }
     }
 
-    /// A later mail knows more: move the existing rule to the new window.
+    /// A later mail knows more: move the existing rule `ruleId` to the new window.
     async fn updateRuleFor(
         &self,
         entry: &DeliveryAnnouncement,
+        ruleId: i64,
         carrier: &str,
         window: &DeliveryWindow,
         spec: &crate::doorbell::ruleApiClient::RuleSpec,
         now: DateTime<Local>,
     ) {
-        match self.client.updateRule(entry.ruleId, spec).await {
+        match self.client.updateRule(ruleId, spec).await {
             Ok(()) => {
-                self.store.setWindow(&entry.deliveryId, window, now);
+                self.store.setWindow(&entry.deliveryId, entry.packageNo, window, now);
                 info!(
                     "Delivery {}: doorbell rule {} moved from {} to {}",
-                    entry.deliveryId, entry.ruleId, entry.window, window
+                    entry.deliveryId, ruleId, entry.window, window
                 );
                 self.logEvent(
                     LogEventType::DeliveryWindowChanged,
@@ -217,7 +263,7 @@ impl Reconciler {
                 .await;
                 self.logEvent(
                     LogEventType::RuleUpdated,
-                    format!("Rule {} for delivery {} now covers {}", entry.ruleId, entry.deliveryId, window),
+                    format!("Rule {} for delivery {} now covers {}", ruleId, entry.deliveryId, window),
                 )
                 .await;
 
@@ -227,24 +273,25 @@ impl Reconciler {
                         carrier,
                         deliveryId: &entry.deliveryId,
                         sourceName: &entry.sourceName,
-                        ruleId: entry.ruleId,
+                        ruleId,
                         ruleName: &spec.name,
                         window,
                         previousWindow: Some(&entry.window),
+                        remainingRules: None,
                     })
                     .await;
             }
             // The rule is gone - deleted at the end of its lifetime, or by hand. Recreating it would
             // resurrect a delivery that the doorbell service already considers over.
             Err(ApiError::NotFound) => {
-                self.store.markDone(&entry.deliveryId, now);
+                self.store.setState(&entry.deliveryId, entry.packageNo, AnnouncementState::Done, now);
                 info!(
                     "Delivery {}: doorbell rule {} no longer exists, the delivery counts as done",
-                    entry.deliveryId, entry.ruleId
+                    entry.deliveryId, ruleId
                 );
                 self.logEvent(
                     LogEventType::RuleGone,
-                    format!("Rule {} for delivery {} no longer exists", entry.ruleId, entry.deliveryId),
+                    format!("Rule {} for delivery {} no longer exists", ruleId, entry.deliveryId),
                 )
                 .await;
             }
@@ -252,11 +299,11 @@ impl Reconciler {
                 // The entry keeps its old window, so the next attempt sees the difference again.
                 error!(
                     "Delivery {}: could not update the doorbell rule {}: {}",
-                    entry.deliveryId, entry.ruleId, e
+                    entry.deliveryId, ruleId, e
                 );
                 self.logEvent(
                     LogEventType::RuleApiFailed,
-                    format!("Updating rule {} for delivery {} failed: {}", entry.ruleId, entry.deliveryId, e),
+                    format!("Updating rule {} for delivery {} failed: {}", ruleId, entry.deliveryId, e),
                 )
                 .await;
             }
@@ -265,15 +312,348 @@ impl Reconciler {
 
     /// Closes the deliveries whose window has passed. Their rules are deleted by the doorbell service
     /// itself; this only stops the announcements from being reconsidered.
+    ///
+    /// A package with products only expires: no mail said it was delivered, so it is late, and a
+    /// later mail with a new window brings it back.
     pub async fn closePassedDeliveries(&self, now: DateTime<Local>) {
         for entry in self.store.activeAndPassed(now) {
-            self.store.markDone(&entry.deliveryId, now);
+            let label = self.labelOf(&entry.deliveryId, entry.packageNo);
+            if entry.products.is_empty() {
+                self.store.setState(&entry.deliveryId, entry.packageNo, AnnouncementState::Done, now);
+                self.logEvent(LogEventType::DeliveryDone, format!("Delivery {} ({}) is over", label, entry.window)).await;
+            } else {
+                self.store.setState(&entry.deliveryId, entry.packageNo, AnnouncementState::Expired, now);
+                self.logEvent(
+                    LogEventType::DeliveryDone,
+                    format!("Package {} ({}) is over without a delivery report", label, entry.window),
+                )
+                .await;
+            }
+        }
+    }
+
+    // ---------------------------- Packages (block mode) ----------------------------
+
+    /// One block of a mail in block mode: plan what it means for the order's packages, carry it out.
+    async fn handlePackage(&self, origin: &AnnouncementOrigin<'_>, announcement: &FoundAnnouncement, now: DateTime<Local>) {
+        let deliveryId = &announcement.deliveryId;
+        let packages = self.store.packagesOf(deliveryId);
+        let blockOrigin = BlockOrigin {
+            sourceName: origin.sourceName,
+            crawlerName: origin.crawlerName,
+        };
+        let plan = if announcement.delivered {
+            planDelivery(&packages, deliveryId, &announcement.products, &blockOrigin, origin.sentAt, now)
+        } else if let Some(window) = &announcement.window {
+            planAnnouncement(
+                &packages,
+                deliveryId,
+                &announcement.products,
+                window,
+                &blockOrigin,
+                origin.sentAt,
+                now,
+            )
+        } else {
+            debug!("Package of {} has no announced window, nothing to do", deliveryId);
+            return;
+        };
+        if plan.packages.is_empty() {
+            debug!("Package of {} is unchanged ({})", deliveryId, origin.itemDescription);
+            return;
+        }
+        self.executePlan(origin, deliveryId, &packages, plan, now).await;
+    }
+
+    /// Carries out a plan: the doorbell calls first, then the packages are stored as they turned out.
+    async fn executePlan(
+        &self,
+        origin: &AnnouncementOrigin<'_>,
+        deliveryId: &str,
+        before: &[DeliveryAnnouncement],
+        plan: PackagePlan,
+        now: DateTime<Local>,
+    ) {
+        let PackagePlan { mut packages, actions } = plan;
+        let isNew = |packageNo: u32| !before.iter().any(|p| p.packageNo == packageNo);
+        let packageCount = before.len() + packages.iter().filter(|p| isNew(p.packageNo)).count();
+        let namePrefix = self.namePrefixOf(origin);
+
+        for package in packages.iter().filter(|p| isNew(p.packageNo) && p.state == AnnouncementState::Active) {
+            let label = packageLabel(deliveryId, package.packageNo, packageCount);
             self.logEvent(
-                LogEventType::DeliveryDone,
-                format!("Delivery {} ({}) is over", entry.deliveryId, entry.window),
+                LogEventType::DeliveryFound,
+                format!("Package {} for {} ({})", label, package.window, origin.itemDescription),
             )
             .await;
         }
+
+        let mut deleted: Vec<(u32, i64)> = Vec::new();
+        for action in actions {
+            match action {
+                RuleAction::Create { packageNo } => {
+                    let package = findPackage(&mut packages, packageNo);
+                    self.createPackageRule(package, namePrefix, packageCount, now).await;
+                }
+                RuleAction::Move {
+                    packageNo,
+                    ruleId,
+                    previousWindow,
+                    revive,
+                } => {
+                    let package = findPackage(&mut packages, packageNo);
+                    self.movePackageRule(package, ruleId, &previousWindow, revive, namePrefix, packageCount, now).await;
+                }
+                RuleAction::Rename { packageNo, ruleId } => {
+                    let package = findPackage(&mut packages, packageNo);
+                    self.renamePackageRule(package, ruleId, namePrefix, packageCount, now).await;
+                }
+                RuleAction::Delete {
+                    packageNo,
+                    ruleId,
+                    delivered,
+                } => {
+                    let label = packageLabel(deliveryId, packageNo, packageCount);
+                    match self.client.deleteRule(ruleId).await {
+                        Ok(()) => {
+                            info!("Package {}: doorbell rule {} deleted", label, ruleId);
+                            let why = if delivered {
+                                "delivered"
+                            } else {
+                                "its products come with another package"
+                            };
+                            self.logEvent(
+                                LogEventType::RuleDeleted,
+                                format!("Rule {} for package {} deleted: {}", ruleId, label, why),
+                            )
+                            .await;
+                            if delivered {
+                                deleted.push((packageNo, ruleId));
+                            }
+                        }
+                        Err(e) => {
+                            // The rule stays until the end of its window, when the doorbell deletes it.
+                            error!("Package {}: could not delete the doorbell rule {}: {}", label, ruleId, e);
+                            self.logEvent(
+                                LogEventType::RuleApiFailed,
+                                format!("Deleting rule {} for package {} failed: {}", ruleId, label, e),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        for package in packages.iter().filter(|p| p.state == AnnouncementState::Delivered) {
+            let wasDelivered = before.iter().any(|old| old.packageNo == package.packageNo && old.state == AnnouncementState::Delivered);
+            if !wasDelivered {
+                let label = packageLabel(deliveryId, package.packageNo, packageCount);
+                self.logEvent(
+                    LogEventType::PackageDelivered,
+                    format!("Package {} delivered ({})", label, origin.itemDescription),
+                )
+                .await;
+            }
+        }
+        self.store.save(&packages);
+
+        // Only now the count of what is left is true.
+        let remaining =
+            self.store.packagesOf(deliveryId).iter().filter(|p| p.state == AnnouncementState::Active && p.ruleId.is_some()).count();
+        for (packageNo, ruleId) in deleted {
+            let Some(package) = packages.iter().find(|p| p.packageNo == packageNo) else {
+                continue;
+            };
+            let label = packageLabel(deliveryId, packageNo, packageCount);
+            let ruleName = crate::deliveries::ruleMapper::ruleName(namePrefix, &label);
+            self.notifier
+                .notify(&DeliveryNotification {
+                    event: DeliveryEvent::RuleDeleted,
+                    carrier: namePrefix,
+                    deliveryId: &label,
+                    sourceName: origin.sourceName,
+                    ruleId,
+                    ruleName: &ruleName,
+                    window: &package.window,
+                    previousWindow: None,
+                    remainingRules: Some(remaining),
+                })
+                .await;
+        }
+    }
+
+    /// A package needs a rule: new, split off, brought back, or the doorbell was unreachable before.
+    async fn createPackageRule(&self, package: &mut DeliveryAnnouncement, namePrefix: &str, packageCount: usize, now: DateTime<Local>) {
+        let label = packageLabel(&package.deliveryId, package.packageNo, packageCount);
+        let spec = match ruleSpecForWindow(&label, namePrefix, &package.window, &self.ruleCreation, now) {
+            Ok(spec) => spec,
+            Err(e) => {
+                self.logEvent(
+                    LogEventType::DeliveryNotUsable,
+                    format!("Package {}: {} ({})", label, e, package.window),
+                )
+                .await;
+                if package.window.to <= now {
+                    package.state = AnnouncementState::Expired;
+                }
+                return;
+            }
+        };
+        match self.client.createRule(&spec).await {
+            Ok(ruleId) => {
+                package.ruleId = Some(ruleId);
+                info!("Package {}: created doorbell rule {} for {}", label, ruleId, package.window);
+                self.logEvent(
+                    LogEventType::RuleCreated,
+                    format!("Rule {} for package {} ({})", ruleId, label, package.window),
+                )
+                .await;
+                self.notifier
+                    .notify(&DeliveryNotification {
+                        event: DeliveryEvent::RuleCreated,
+                        carrier: namePrefix,
+                        deliveryId: &label,
+                        sourceName: &package.sourceName,
+                        ruleId,
+                        ruleName: &spec.name,
+                        window: &package.window,
+                        previousWindow: None,
+                        remainingRules: None,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                // Stored without a rule id; the next mail about the package tries again.
+                package.ruleId = None;
+                error!("Package {}: could not create the doorbell rule: {}", label, e);
+                self.logEvent(
+                    LogEventType::RuleApiFailed,
+                    format!("Creating a rule for package {} failed: {}", label, e),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// A later mail moved the package to another window.
+    #[allow(clippy::too_many_arguments)]
+    async fn movePackageRule(
+        &self,
+        package: &mut DeliveryAnnouncement,
+        ruleId: i64,
+        previousWindow: &crate::crawlers::deliveryWindow::DeliveryWindow,
+        revive: bool,
+        namePrefix: &str,
+        packageCount: usize,
+        now: DateTime<Local>,
+    ) {
+        let label = packageLabel(&package.deliveryId, package.packageNo, packageCount);
+        let spec = match ruleSpecForWindow(&label, namePrefix, &package.window, &self.ruleCreation, now) {
+            Ok(spec) => spec,
+            Err(e) => {
+                self.logEvent(
+                    LogEventType::DeliveryNotUsable,
+                    format!("Package {}: {} ({})", label, e, package.window),
+                )
+                .await;
+                package.window = previousWindow.clone();
+                return;
+            }
+        };
+        match self.client.updateRule(ruleId, &spec).await {
+            Ok(()) => {
+                info!(
+                    "Package {}: doorbell rule {} moved from {} to {}",
+                    label, ruleId, previousWindow, package.window
+                );
+                self.logEvent(
+                    LogEventType::DeliveryWindowChanged,
+                    format!("Package {}: {} -> {}", label, previousWindow, package.window),
+                )
+                .await;
+                self.notifier
+                    .notify(&DeliveryNotification {
+                        event: DeliveryEvent::RuleMoved,
+                        carrier: namePrefix,
+                        deliveryId: &label,
+                        sourceName: &package.sourceName,
+                        ruleId,
+                        ruleName: &spec.name,
+                        window: &package.window,
+                        previousWindow: Some(previousWindow),
+                        remainingRules: None,
+                    })
+                    .await;
+            }
+            // The rule of a late package was deleted at the end of its window: a new one is needed.
+            Err(ApiError::NotFound) if revive => {
+                package.ruleId = None;
+                self.createPackageRule(package, namePrefix, packageCount, now).await;
+            }
+            Err(ApiError::NotFound) => {
+                package.ruleId = None;
+                package.state = AnnouncementState::Done;
+                self.logEvent(
+                    LogEventType::RuleGone,
+                    format!("Rule {} for package {} no longer exists", ruleId, label),
+                )
+                .await;
+            }
+            Err(e) => {
+                // The package keeps its old window, so the next mail sees the difference again.
+                package.window = previousWindow.clone();
+                error!("Package {}: could not update the doorbell rule {}: {}", label, ruleId, e);
+                self.logEvent(
+                    LogEventType::RuleApiFailed,
+                    format!("Updating rule {} for package {} failed: {}", ruleId, label, e),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// The order got a second package: the first rule's name gets its number.
+    async fn renamePackageRule(
+        &self,
+        package: &mut DeliveryAnnouncement,
+        ruleId: i64,
+        namePrefix: &str,
+        packageCount: usize,
+        now: DateTime<Local>,
+    ) {
+        let label = packageLabel(&package.deliveryId, package.packageNo, packageCount);
+        let Ok(spec) = ruleSpecForWindow(&label, namePrefix, &package.window, &self.ruleCreation, now) else {
+            // The window has passed: the rule is about to be deleted anyway.
+            return;
+        };
+        match self.client.updateRule(ruleId, &spec).await {
+            Ok(()) => {
+                self.logEvent(LogEventType::RuleUpdated, format!("Rule {} renamed to \"{}\"", ruleId, spec.name)).await;
+            }
+            Err(ApiError::NotFound) => {
+                package.ruleId = None;
+                package.state = AnnouncementState::Done;
+                self.logEvent(
+                    LogEventType::RuleGone,
+                    format!("Rule {} for package {} no longer exists", ruleId, label),
+                )
+                .await;
+            }
+            Err(e) => {
+                error!("Package {}: could not rename the doorbell rule {}: {}", label, ruleId, e);
+                self.logEvent(
+                    LogEventType::RuleApiFailed,
+                    format!("Renaming rule {} for package {} failed: {}", ruleId, label, e),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Name of a package for logs: with its number if the delivery has more than one.
+    fn labelOf(&self, deliveryId: &str, packageNo: u32) -> String {
+        packageLabel(deliveryId, packageNo, self.store.packagesOf(deliveryId).len())
     }
 
     async fn logEvent(&self, eventType: LogEventType, details: String) {
@@ -281,5 +661,205 @@ impl Reconciler {
     }
 }
 
+/// The package with that number - planned actions only name packages of their own plan.
+fn findPackage(packages: &mut [DeliveryAnnouncement], packageNo: u32) -> &mut DeliveryAnnouncement {
+    packages.iter_mut().find(|p| p.packageNo == packageNo).expect("an action refers to a planned package")
+}
+
 /// Handed to the poll service, which does not need to know how reconciliation works.
 pub type SharedReconciler = Arc<Reconciler>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::CrawlItem;
+    use crate::configStore::{CrawlerConfig, DoorbellConfig};
+    use crate::crawlers::crawler::Crawler;
+    use crate::crawlers::deliveryWindow::WindowRules;
+    use crate::crawlers::regexCrawler::RegexCrawler;
+    use crate::doorbell::ruleApiClient::RuleSpec;
+    use crate::notifications::notifier::Notifier;
+
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::routing::{post, put};
+    use axum::{Json, Router};
+    use chrono::{Duration, NaiveDate, TimeZone};
+    use rusqlite::Connection;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    const ORDER: &str = "302-1111111-1111111";
+
+    /// The rules of the fake doorbell service, by id.
+    #[derive(Default)]
+    struct FakeDoorbell {
+        rules: BTreeMap<i64, RuleSpec>,
+        nextId: i64,
+    }
+
+    type Doorbell = Arc<Mutex<FakeDoorbell>>;
+
+    /// The doorbell's rule API, as far as the reconciler uses it, on a free local port.
+    async fn startFakeDoorbell() -> (String, Doorbell) {
+        async fn create(State(doorbell): State<Doorbell>, Json(rule): Json<RuleSpec>) -> Json<serde_json::Value> {
+            let mut doorbell = doorbell.lock().unwrap();
+            doorbell.nextId += 1;
+            let id = doorbell.nextId;
+            doorbell.rules.insert(id, rule);
+            Json(serde_json::json!({ "id": id }))
+        }
+        async fn update(State(doorbell): State<Doorbell>, Path(id): Path<i64>, Json(rule): Json<RuleSpec>) -> StatusCode {
+            match doorbell.lock().unwrap().rules.get_mut(&id) {
+                Some(stored) => {
+                    *stored = rule;
+                    StatusCode::OK
+                }
+                None => StatusCode::NOT_FOUND,
+            }
+        }
+        async fn remove(State(doorbell): State<Doorbell>, Path(id): Path<i64>) -> StatusCode {
+            match doorbell.lock().unwrap().rules.remove(&id) {
+                Some(_) => StatusCode::NO_CONTENT,
+                None => StatusCode::NOT_FOUND,
+            }
+        }
+
+        let doorbell: Doorbell = Arc::default();
+        let app = Router::new()
+            .route("/api/rules", post(create))
+            .route("/api/rules/{id}", put(update).delete(remove))
+            .with_state(doorbell.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, doorbell)
+    }
+
+    /// Rule names and start dates, sorted by name.
+    fn rulesOf(doorbell: &Doorbell) -> Vec<(String, String)> {
+        let mut rules: Vec<(String, String)> =
+            doorbell.lock().unwrap().rules.values().map(|rule| (rule.name.clone(), rule.startDate.clone())).collect();
+        rules.sort();
+        rules
+    }
+
+    fn rule(name: &str, startDate: &str) -> (String, String) {
+        (name.to_string(), startDate.to_string())
+    }
+
+    fn localTime(month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        let naive = NaiveDate::from_ymd_opt(2026, month, day).unwrap().and_hms_opt(hour, minute, 0).unwrap();
+        Local.from_local_datetime(&naive).earliest().unwrap()
+    }
+
+    /// The "amazon-mail" entry of the config.
+    fn amazonCrawler() -> RegexCrawler {
+        let cfg = CrawlerConfig {
+            namePrefix: Some("Amazon".to_string()),
+            receiver: Some("Patrick - Musterstadt".to_string()),
+            deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
+            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
+            deliveryDateFuture: vec!["Ankunft {Weekday}".to_string(), "Zustellung: {Weekday}".to_string()],
+            deliveredMarker: Some(r"\bzugestellt\b".to_string()),
+            productLine: Some(r"(?m)^\* (.+)$".to_string()),
+            quantityLine: Some(r"Menge: (\d+)".to_string()),
+        };
+        let rules = WindowRules {
+            tolerance: Duration::minutes(120),
+            fullDayStartHour: 8,
+            fullDayEndHour: 20,
+        };
+        RegexCrawler::new("amazon-mail", &cfg, rules).unwrap()
+    }
+
+    /// Crawls one mail and hands its blocks to the reconciler, as the poll service does.
+    async fn processMail(reconciler: &Reconciler, crawler: &RegexCrawler, plainText: &str, sentAt: DateTime<Local>) {
+        let item = CrawlItem {
+            itemId: "<test@amazon.de>".to_string(),
+            sequence: None,
+            description: "test mail".to_string(),
+            sentAt,
+            rawText: String::new(),
+            decodedTexts: vec![plainText.to_string()],
+            plainText: Some(plainText.replace('\n', "\r\n")),
+        };
+        let origin = AnnouncementOrigin {
+            sourceName: "mail",
+            crawlerName: crawler.name(),
+            namePrefix: crawler.namePrefix(),
+            itemDescription: &item.description,
+            sentAt,
+        };
+        reconciler.handleAnnouncements(&origin, &crawler.findAnnouncements(&item), sentAt).await;
+    }
+
+    #[tokio::test]
+    async fn amazonOrderGetsOneRulePerPackageUntilDelivered() {
+        let (url, doorbell) = startFakeDoorbell().await;
+        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+        let (logTx, mut logRx) = mpsc::channel::<LogEvent>(16);
+        tokio::spawn(async move { while logRx.recv().await.is_some() {} });
+        let client = Arc::new(RuleApiClient::new(&DoorbellConfig {
+            baseUrl: url,
+            apiToken: "test".to_string(),
+        }));
+        let ruleCreation = RuleCreationConfig {
+            namePrefix: String::new(),
+            autoAck: true,
+            singleShot: false,
+            deleteAtEnd: true,
+        };
+        let notifier = Arc::new(Notifier::withoutSinks(logTx.clone()));
+        let reconciler = Reconciler::new(store.clone(), client, ruleCreation, notifier, logTx);
+        let crawler = amazonCrawler();
+
+        // Order confirmation, Monday 23 Nov: three packages of this order, one of another.
+        let order = include_str!("../crawlers/testdata/amazon-order-confirmation-2026-11-23.txt");
+        processMail(&reconciler, &crawler, order, localTime(11, 23, 8, 55)).await;
+        assert_eq!(
+            rulesOf(&doorbell),
+            vec![
+                rule("Amazon 302-1111111-1111111 (1)", "2026-11-28"),
+                rule("Amazon 302-1111111-1111111 (2)", "2026-11-27"),
+                rule("Amazon 302-1111111-1111111 (3)", "2026-11-25"),
+                rule("Amazon 302-2222222-2222222", "2026-11-27"),
+            ]
+        );
+
+        // Wednesday passes without a delivery report: package 3 is late, not done.
+        reconciler.closePassedDeliveries(localTime(11, 25, 21, 0)).await;
+        assert_eq!(store.get(ORDER, 3).unwrap().state, AnnouncementState::Expired);
+
+        // "In Zustellung", Thursday: three of the four Friday products come today.
+        let inDelivery = include_str!("../crawlers/testdata/amazon-in-delivery-2026-11-26.txt");
+        processMail(&reconciler, &crawler, inDelivery, localTime(11, 26, 11, 21)).await;
+        let rules = rulesOf(&doorbell);
+        assert!(rules.contains(&rule("Amazon 302-1111111-1111111 (2)", "2026-11-26")), "{:?}", rules);
+        assert!(rules.contains(&rule("Amazon 302-1111111-1111111 (4)", "2026-11-27")), "{:?}", rules);
+
+        // "Zugestellt", Thursday afternoon: package 2 is complete and its rule deleted.
+        let delivered = include_str!("../crawlers/testdata/amazon-delivered-2026-11-26.txt");
+        processMail(&reconciler, &crawler, delivered, localTime(11, 26, 17, 26)).await;
+        assert_eq!(
+            rulesOf(&doorbell),
+            vec![
+                rule("Amazon 302-1111111-1111111 (1)", "2026-11-28"),
+                // Still in the fake service; the real one deletes it at the end of its window.
+                rule("Amazon 302-1111111-1111111 (3)", "2026-11-25"),
+                rule("Amazon 302-1111111-1111111 (4)", "2026-11-27"),
+                rule("Amazon 302-2222222-2222222", "2026-11-27"),
+            ]
+        );
+        let package2 = store.get(ORDER, 2).unwrap();
+        assert_eq!(package2.state, AnnouncementState::Delivered);
+        assert_eq!(package2.ruleId, None);
+
+        // The mails of the day read again after an update: nothing moves.
+        let before = rulesOf(&doorbell);
+        processMail(&reconciler, &crawler, inDelivery, localTime(11, 26, 11, 21)).await;
+        processMail(&reconciler, &crawler, delivered, localTime(11, 26, 17, 26)).await;
+        assert_eq!(rulesOf(&doorbell), before);
+    }
+}

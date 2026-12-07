@@ -12,8 +12,10 @@ Two abstractions for reading, both extensible by one more variant / match arm:
   account, restricted to a single folder. Fetching happens in `spawn_blocking`, since the `imap`
   crate is blocking.
 * **Crawler** (`src/crawlers/`) - extracts delivery ids and the delivery window out of a fetched
-  item. `regexCrawler` applies the configured `deliveryIdentifier` regex and the two date patterns;
-  the `dhl-mail` crawler is just this crawler with DHL patterns.
+  item. `regexCrawler` applies the configured `deliveryIdentifier` regex and the date patterns;
+  the `dhl-mail` crawler is just this crawler with DHL patterns. With `productLine` configured it
+  works in block mode (`blockMode.rs`): one announcement per package, with its products - see
+  [Packages](#packages-amazon).
 
 `src/pollService.rs` glues them together: it queries every source at startup and then every
 `queryIntervalSeconds`, runs the source's crawler over the new items and hands what it finds to the
@@ -42,9 +44,37 @@ reconciler.
 The rules are created with `deleteAtEnd`, so the doorbell service removes them itself once their
 window is over.
 
+### Packages (Amazon)
+
+An Amazon order (one `Bestellnr.`) comes in several packages with different days, and Amazon splits
+them again after the order confirmation: four products announced for Friday may arrive as three on
+Thursday and one later. So a delivery id can have several packages, each with its own rule, named
+`Amazon 302-1111111-1111111 (2)` - without the number while the order has only one package.
+
+The crawler reads the mail's plain text part block by block (day line, receiver, `Bestellnr.`,
+products) and reports each block with its products. `src/deliveries/packagePlanner.rs` decides what
+a block means, `reconciler.rs` carries it out:
+
+| Block                                            | What happens                                                                |
+| ------------------------------------------------ | --------------------------------------------------------------------------- |
+| announced, products not known yet                | new package, rule created                                                   |
+| announced, products in a package                 | that package (most products in common) takes the block's window: rule moved |
+| ... the package has more products than the block | the others are split into a new package that keeps the old window, own rule |
+| ... products of the block sit in another package | they move over; a package left empty is closed and its rule deleted         |
+| delivered                                        | its products are marked; all products of a package delivered: rule deleted  |
+| delivered, products never announced              | remembered as delivered, so an older mail read later creates no rule        |
+
+* The **latest mail wins**: a package remembers the send time of the mail that last described it, and
+  a block of an older mail - read again after a re-scan or an update - changes nothing. Mails are
+  processed by send time, not by UID, for the same reason.
+* A package whose window passes without a delivery report is **expired**, not done: Amazon is late
+  now and then, and a later mail with a window still ahead brings its rule back. **Delivered** is final.
+* Deleting a rule because the package was delivered sends a notification (`bodyDeliveryDone`), with
+  the number of rules still active for the same order (`{remainingRulesCount}`).
+
 ### Fetching only what is new
 
-Every item is fetched and parsed exactly once - forever. Without that, every poll would download the
+Every item is fetched and parsed exactly once - per build, see below. Without that, every poll would download the
 whole folder again, including all the mail that has nothing to do with deliveries.
 `src/deliveries/processedItemStore.rs` remembers two things, and `mailSource` uses both:
 
@@ -57,7 +87,15 @@ whole folder again, including all the mail that has nothing to do with deliverie
    a low UID, which a high-water mark alone would miss.
 
 In the steady state a poll is a single IMAP search with no hits and no download at all. The
-**Re-scan** button on the deliveries page is the only way to make a source deliver its items again.
+**Re-scan** button on the deliveries page makes a source deliver all its items again.
+
+**After an update**, the items of the current day are read again: a new build or a new
+`configVersion` may find what the previous one missed. The database remembers which build and config
+version crawled last (table `storeInfo`). On startup with another one, it forgets the items processed
+since midnight and the UID mark of their sources, so the first poll fetches exactly those again - the
+older ones are still known by their `Message-ID`. Reading a mail again is harmless: a delivery that is
+unchanged or over stays as it is. The service log shows this as "Today's items read again after an
+update".
 
 ### Date parsing
 
@@ -99,6 +137,7 @@ cargo build --release
 
 ```json
 {
+    "configVersion": 1,
     "general": {
         "queryIntervalSeconds": 600,
         "toleranceMinutes": 120,
@@ -142,6 +181,11 @@ cargo build --release
     }
 }
 ```
+
+### configVersion
+
+A number raised by hand with every change of the config. It is shown on the main
+page, and running the service with a raised config version means that mails are processed again.
 
 ### general
 
@@ -188,14 +232,15 @@ the two do not span anything, since that would refuse every announcement.
 
 ### crawlers
 
-* `namePrefix` - optional, prefixed to the delivery id to name the rule, e.g. `DHL 357820075428` or
-  `Amazon 305-3203050-2444367`. It belongs to the crawler because it says which carrier the parcel
+* `namePrefix` - optional, prefixed to the delivery id to name the rule, e.g. `DHL 123456789012` or
+  `Amazon 302-5555555-5555555`. It belongs to the crawler because it says which carrier the parcel
   came from; `ruleCreation.namePrefix` is only the fallback.
 * `deliveryIdentifier` - a regex. Capture group 1 is the delivery id; patterns without a group use
   the whole match. It also decides *whether* a crawler feels responsible for a mail at all, so it has
   to be specific enough not to fire on another carrier's mail.
 * `deliveryDateToday` / `deliveryDateRelativeDay` / `deliveryDateFuture` - all optional; a crawler
-  without any of them reports `window unknown`. They are **not** regexes but literal text with
+  without any of them reports `window unknown`. Each takes one pattern or a list of them, e.g.
+  `["Ankunft {Weekday}", "Zustellung: {Weekday}"]`. They are **not** regexes but literal text with
   placeholders:
 
   | Placeholder     | Matches                          | Example    |
@@ -219,9 +264,11 @@ the two do not span anything, since that would refuse every announcement.
      **sent**, widened by `toleranceMinutes` on both sides.
   2. `deliveryDateRelativeDay` needs a `{RelativeDay}` (`heute`, `morgen`, `uebermorgen`); the window
      is the whole of that day, counted from the send day.
-  3. `deliveryDateFuture` needs a `{DD.MM}`; the window is the whole of that day, and the year follows
-     from the send day. A `{Weekday}` in the pattern is cross-checked against the date and the match is
-     rejected if the two disagree.
+  3. `deliveryDateFuture` needs a `{DD.MM}` or a `{Weekday}`; the window is the whole of that day.
+     With a `{DD.MM}` the year follows from the send day, and a `{Weekday}` next to it is only
+     cross-checked against the date - the match is rejected if the two disagree. A `{Weekday}` alone
+     (`Ankunft {Weekday}`) is the next such day after the send day, at most a week ahead: a `Montag`
+     written on a Monday is the Monday after, since for the send day itself the mail says `heute`.
 
   "The whole of a day" is `fullDayStartHour` to `fullDayEndHour`, without tolerance - it is wide
   enough already. Whichever of the three matched, the window is narrowed to those same hours of the
@@ -229,19 +276,48 @@ the two do not span anything, since that would refuse every announcement.
 
   A `{HH:MM}` of `24:00` is read as the end of the day.
 
+* Block mode, for mails that list several packages - all optional, `productLine` switches it on:
+  * `productLine` - regex of one product line, group 1 is the title, e.g. `(?m)^\* (.+)$`.
+  * `quantityLine` - regex of the quantity after a product line, group 1 is the number, e.g.
+    `Menge: (\d+)`. Without it every product counts once.
+  * `deliveredMarker` - regex that makes a block a delivery report, e.g. `\bzugestellt\b`. It is
+    case-sensitive on purpose: "Heute zugestellt" counts, the "Zugestellt" step of Amazon's progress
+    bar at the top of every mail does not.
+  * `receiver` - the receiver line a block must carry, e.g. `Patrick - Musterstadt`. Blocks for anybody
+    else are skipped, even in the same mail or the same order - they are not for this door. Dashes,
+    whitespace and case are not compared (the mail writes an en dash). Without it every block counts.
+
+  In block mode only the mail's `text/plain` part is read: it is linear and free of markup, while the
+  HTML part puts tables, spans and invisible characters between the words. A mail without a plain
+  text part is logged and skipped.
+
+### notificationSinks
+
+Every sink gets a `subject` and two body templates:
+
+* `bodyDeliveryExpected` - a rule was created or moved: a delivery is expected.
+* `bodyDeliveryDone` - a rule was deleted because (a package of) the delivery has arrived.
+
+Placeholders, in all three: `{event}` (`created`, `moved`, `deleted`), `{carrier}`, `{trackingNumber}`
+(with the package number if the order has several), `{deliveryDate}`, `{deliveryWindow}`,
+`{previousWindow}`, `{previousWindowNote}` (" (previously ...)" for a moved rule, else empty),
+`{ruleId}`, `{ruleName}`, `{source}`, `{doorbellServerAddress}` and `{remainingRulesCount}` (how many
+other rules of the same order are still active, 0 for a delivery that is not split into packages). An
+unknown placeholder stops the service at startup.
+
 ### Supported carriers
 
 All of them come out of the same `regexCrawler`, only the config differs:
 
-| Crawler       | Senders                                                        | Id                               | Announcements                                                     |
-| ------------- | -------------------------------------------------------------- | -------------------------------- | ----------------------------------------------------------------- |
-| `dhl-mail`    | `@dhl.de`                                                      | `piececode=...`                  | `heute zwischen 13:45 - 15:15 Uhr ...`, `am Mittwoch, den 12.08.` |
-| `amazon-mail` | `shipment-tracking@amazon.de`, `versandbestaetigung@amazon.de` | `Bestellnr. 305-3203050-2444367` | `Zustellung heute 15:15 - 18:15`, `Ankunft morgen`                |
-| `dpd-mail`    | `@service.dpd.de`                                              | `parcelno=MPS06265016399563...`  | `heute zwischen 13:11 und 15:11 Uhr`                              |
+| Crawler       | Senders                                                                                                                      | Id                                                     | Announcements                                                                                                     |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `dhl-mail`    | `@dhl.de`                                                                                                                    | `piececode=...`                                        | `heute zwischen 13:45 - 15:15 Uhr ...`, `am Mittwoch, den 12.08.`                                                 |
+| `amazon-mail` | `@amazon.de` - Amazon writes from `shipment-tracking@`, `versandbestaetigung@`, `bestellbestaetigung@`, `order-update@`, ... | `Bestellnr. 302-5555555-5555555`, one rule per package | `Zustellung heute 15:15 - 18:15`, `Ankunft morgen`, `Ankunft Mittwoch`, `Zustellung: Freitag`, `Heute zugestellt` |
+| `dpd-mail`    | `@service.dpd.de`                                                                                                            | `parcelno=MPS01234567890123...`                        | `heute zwischen 13:11 und 15:11 Uhr`                                                                              |
 
 DPD sends an HTML-only mail ("Predict") on the delivery day. Its tracking links carry the parcel
 number as `parcelno=MPS<parcel number><shipping date>`; the crawler takes the 14 digit parcel number
-that the mail also shows, so `DPD 06265016399563`:
+that the mail also shows, so `DPD 01234567890123`:
 
 ```json
 "dpd-mail": {
@@ -253,11 +329,27 @@ that the mail also shows, so `DPD 06265016399563`:
 
 The pattern starts at `zwischen` because DPD puts a `<span>` between `heute` and `zwischen`.
 
-Amazon sends the shipping confirmation with `Ankunft morgen` first and the `In Zustellung` mail with
-the precise window on the delivery day - the second one moves the rule that the first one created.
+Amazon sends the order confirmation (`Zustellung: Freitag` or `Ankunft Mittwoch`), the shipping
+confirmation (`Ankunft morgen`), the `In Zustellung` mail on the delivery day (`Ankunft heute`, or a
+precise `Zustellung heute 15:15 - 18:15`) and the `Zugestellt` mail. Every one of them lists the
+packages as blocks, so the crawler runs in block mode, see [Packages](#packages-amazon):
+
+```json
+"amazon-mail": {
+    "namePrefix": "Amazon",
+    "receiver": "Patrick - Musterstadt",
+    "deliveryIdentifier": "Bestellnr\\.(?:\\s|<[^>]*>|\\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})",
+    "deliveryDateToday": "Zustellung heute {HH:MM} - {HH:MM}",
+    "deliveryDateRelativeDay": "Ankunft {RelativeDay}",
+    "deliveryDateFuture": ["Ankunft {Weekday}", "Zustellung: {Weekday}"],
+    "deliveredMarker": "\\bzugestellt\\b",
+    "productLine": "(?m)^\\* (.+)$",
+    "quantityLine": "Menge: (\\d+)"
+}
+```
 
 Note that all searching happens in the MIME parts decoded to text, not in the raw mail source -
-`piececode=3D357820075428` in a raw link would otherwise yield the delivery id `3D357820075428`,
+`piececode=3D123456789012` in a raw link would otherwise yield the delivery id `3D123456789012`,
 since `=3D` is an encoded "=". The raw source is only used for documents that cannot be decoded.
 
 ## Web UI
@@ -265,8 +357,12 @@ since `=3D` is an encoded "=". The raw source is only used for documents that ca
 On `http://localhost:<httpPort>`, login with one of the configured `users`:
 
 * **Main page** - sources, last and next poll, how many deliveries are active, how many mails have
-  been looked at.
-* **Deliveries** - one row per delivery id with its window, state and rule id, and below it the mails
+  been looked at, and the `configVersion` of the loaded config. **Poll mails now** starts a poll
+  cycle right away instead of waiting for `queryIntervalSeconds`.
+* **Deliveries** - one row per package with its window, products (titles on hover), state and rule
+  id - `<none>` if the doorbell service could not be reached; the next mail about the package tries
+  again. States: `active`, `expired` (window passed without a delivery report), `delivered` and
+  `done`. Below it the mails
   that were looked at, including the ones with no delivery id in them. Per source a **Re-scan**
   button, which forgets its processed items, its read position and its deliveries so the next poll
   reads the folder again from `lookBackDays`. Existing rules are left alone - they delete themselves.

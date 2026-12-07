@@ -111,6 +111,7 @@ impl HttpServer {
         let protectedRoutes = Router::new()
             .route("/doLogout", post(Self::handleLogout))
             .route("/rescanSource", post(Self::handleRescanSource))
+            .route("/pollNow", post(Self::handlePollNow))
             .route_layer(axum::middleware::from_fn_with_state(self.state.clone(), Self::requireSession));
 
         // The pages render the "not logged in" page themselves, so they stay reachable without a
@@ -230,6 +231,7 @@ impl HttpServer {
             state.announcements.countByState(AnnouncementState::Done),
             processedCount,
             state.cfg.doorbell.baseUrl.clone(),
+            state.cfg.configVersion,
         )
     }
 
@@ -329,6 +331,17 @@ impl HttpServer {
         let msg = format!("Source {} will be read again at the next poll", form.name);
         Self::setSessionMessage(&state, &cookies, Some(&msg), None).await;
         Redirect::to("/deliveries").into_response()
+    }
+
+    /// Starts a poll cycle now instead of at the next interval. Reads only what is new, like every
+    /// other poll - nothing is forgotten.
+    async fn handlePollNow(State(state): State<Arc<Mutex<HttpState>>>, cookies: Cookies) -> axum::response::Response {
+        let state = state.lock().await;
+        state.pollStatus.requestPollNow();
+        let user = state.sessionManager.getSession(&cookies).await.map(|s| s.user.clone()).unwrap_or_default();
+        Self::logEvent(&state, LogEventType::PollRequested, format!("user: {}", user)).await;
+        Self::setSessionMessage(&state, &cookies, Some("Poll started, reload the page to see its result"), None).await;
+        Redirect::to("/").into_response()
     }
 
     // ----------------- Helpers ----------------------
