@@ -243,13 +243,20 @@ impl AnnouncementStore {
         packages
     }
 
-    /// All packages, newest first, for the web UI.
+    /// All packages, the latest delivery window first - the one furthest in the future on top, for
+    /// the web UI.
     pub fn all(&self) -> Vec<DeliveryAnnouncement> {
         let inner = self.inner.lock().unwrap();
         let mut all: Vec<DeliveryAnnouncement> = inner.announcements.values().cloned().collect();
         // Map order is arbitrary, so sort to keep the web UI stable.
         all.sort_by(|left, right| {
-            right.lastUpdated.cmp(&left.lastUpdated).then(left.deliveryId.cmp(&right.deliveryId)).then(left.packageNo.cmp(&right.packageNo))
+            right
+                .window
+                .from
+                .cmp(&left.window.from)
+                .then(right.window.to.cmp(&left.window.to))
+                .then(left.deliveryId.cmp(&right.deliveryId))
+                .then(left.packageNo.cmp(&right.packageNo))
         });
         all
     }
@@ -369,6 +376,48 @@ impl AnnouncementStore {
         announcement.state = state;
         announcement.lastUpdated = now;
         self.upsert(&announcement);
+    }
+
+    /// Drops the deliveries whose windows all ended before `cutoff`, with their products. Returns how
+    /// many packages went.
+    ///
+    /// A delivery goes as a whole or not at all: an order whose last package is still recent keeps
+    /// its old packages, so their numbers - and the rule names built from them - stay as they are.
+    pub fn deleteEndedBefore(&self, cutoff: DateTime<Local>) -> usize {
+        let deleteProducts = format!("DELETE FROM {PRODUCTS_TABLE} WHERE {DELIVERY_ID_COL} = ?1");
+        let deletePackages = format!("DELETE FROM {TABLE_NAME} WHERE {DELIVERY_ID_COL} = ?1");
+        let mut inner = self.inner.lock().unwrap();
+
+        let mut latestEnd: HashMap<&str, DateTime<Local>> = HashMap::new();
+        for package in inner.announcements.values() {
+            let end = latestEnd.entry(package.deliveryId.as_str()).or_insert(package.window.to);
+            *end = (*end).max(package.window.to);
+        }
+        let old: Vec<String> = latestEnd.into_iter().filter(|(_, end)| *end < cutoff).map(|(id, _)| id.to_string()).collect();
+        if old.is_empty() {
+            return 0;
+        }
+
+        let result = (|| -> rusqlite::Result<usize> {
+            let tx = inner.connection.unchecked_transaction()?;
+            let mut count = 0;
+            for deliveryId in &old {
+                tx.execute(&deleteProducts, rusqlite::params![deliveryId])?;
+                count += tx.execute(&deletePackages, rusqlite::params![deliveryId])?;
+            }
+            tx.commit()?;
+            Ok(count)
+        })();
+        match result {
+            Ok(count) => {
+                inner.announcements.retain(|_, a| !old.contains(&a.deliveryId));
+                count
+            }
+            Err(e) => {
+                error!("Failed to delete old deliveries: {}", e);
+                0
+            }
+        }
     }
 
     /// Drops every package of a source, for the "re-scan" button of the web UI. The rules in the
@@ -521,6 +570,42 @@ mod tests {
             lastUpdated: localTime(7, 11),
             announcedAt: localTime(7, 11),
         }
+    }
+
+    fn packageEnding(deliveryId: &str, packageNo: u32, day: u32) -> DeliveryAnnouncement {
+        let mut p = package(deliveryId, packageNo, None, &["Kissen"]);
+        p.window = DeliveryWindow {
+            from: localTime(day, 8),
+            to: localTime(day, 20),
+        };
+        p
+    }
+
+    #[test]
+    fn oldDeliveriesAreDeletedAsAWhole() {
+        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+        store.save(&[
+            packageEnding("old", 1, 1),
+            // An order whose first package is old, but whose second one is still recent.
+            packageEnding("mixed", 1, 1),
+            packageEnding("mixed", 2, 20),
+            packageEnding("recent", 1, 20),
+        ]);
+
+        assert_eq!(store.deleteEndedBefore(localTime(10, 0)), 1);
+        assert!(store.packagesOf("old").is_empty());
+        assert_eq!(store.packagesOf("mixed").len(), 2);
+        assert_eq!(store.packagesOf("recent").len(), 1);
+        // Nothing left to delete.
+        assert_eq!(store.deleteEndedBefore(localTime(10, 0)), 0);
+    }
+
+    #[test]
+    fn allListsTheLatestWindowFirst() {
+        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+        store.save(&[packageEnding("a", 1, 5), packageEnding("b", 1, 20), packageEnding("c", 1, 12)]);
+        let order: Vec<String> = store.all().into_iter().map(|p| p.deliveryId).collect();
+        assert_eq!(order, vec!["b", "c", "a"]);
     }
 
     /// A database file shared by two store instances, so a test can look at what a restart loads.

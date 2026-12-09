@@ -1,6 +1,6 @@
 [package]
 name = "delivery2door"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,8 @@ axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
 imap = { version = "3.0.0-alpha.15", features = ["native-tls"] }
+# The LIST attributes (`\Trash`) of `imap` are its types; the version is the one `imap` uses.
+imap-proto = "0.16"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "pool", "hostname", "native-tls", "tokio1", "tokio1-native-tls"] }
 mailparse = "0.19"
 native-tls = "0.2"

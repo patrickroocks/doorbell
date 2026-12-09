@@ -118,8 +118,9 @@ pub struct MailSinkConfig {
     pub security: MailSecurity,
     pub from: String,
     pub to: String,
-    /// Subject and bodies, with `{placeholder}`s - see `notifications::template`. The subject is the
-    /// same for every notification.
+    /// Subject and bodies, with `{placeholder}`s - see `notifications::template`. One mail carries all
+    /// notifications of a poll cycle: its subject is rendered for the first one, its body has one
+    /// rendered body per notification.
     pub subject: String,
     /// Body of the mail about a rule that was created or moved: a delivery is expected.
     pub bodyDeliveryExpected: String,
@@ -175,6 +176,10 @@ pub struct MailSourceConfig {
     /// reports something. Two sources on the same folder would not work - they share the record of
     /// what has already been processed and would skip each other's mails.
     pub crawlers: Vec<String>,
+    /// Where mails of a crawler with `deleteOrderDeliveredMails` are moved to. Without it, the mailbox
+    /// the server marks as `\Trash` is used, else one named "Trash" or "Papierkorb".
+    #[serde(default)]
+    pub trashFolder: Option<String>,
 }
 
 /// One entry of the "sources" array, tagged by its "type" field. A future source kind (web page,
@@ -186,6 +191,13 @@ pub enum SourceConfig {
 }
 
 impl SourceConfig {
+    /// How many days back the source reads.
+    pub fn lookBackDays(&self) -> u32 {
+        match self {
+            SourceConfig::Mail(cfg) => cfg.lookBackDays,
+        }
+    }
+
     pub fn crawlerNames(&self) -> &[String] {
         match self {
             SourceConfig::Mail(cfg) => &cfg.crawlers,
@@ -244,6 +256,11 @@ pub struct CrawlerConfig {
     /// Without it every block counts.
     #[serde(default)]
     pub receiver: Option<String>,
+    /// Moves a mail to the trash folder of its mailbox once it is processed, if all it reports are
+    /// delivered packages (Amazon's "Zugestellt" mails) - they are noise in the inbox once the rule is
+    /// gone. A mail that also announces something is kept. Default false.
+    #[serde(default)]
+    pub deleteOrderDeliveredMails: bool,
 }
 
 /// One string or a list of strings, for config keys that grew from one value to several.

@@ -222,7 +222,11 @@ fn inferDate(day: u32, month: u32, sentAt: DateTime<Local>) -> Option<NaiveDate>
 /// "24:00" is midnight at the *end* of the date, which is how an announcement and a `fullDayEndHour`
 /// of 24 name it - `NaiveDate` only knows the hours 0 to 23, where that is the next day's 00:00.
 fn toLocal(date: NaiveDate, hour: u32, minute: u32) -> Option<DateTime<Local>> {
-    let (date, hour) = if hour == 24 && minute == 0 { (date.succ_opt()?, 0) } else { (date, hour) };
+    let (date, hour) = if hour == 24 && minute == 0 {
+        (date.succ_opt()?, 0)
+    } else {
+        (date, hour)
+    };
     let naive = date.and_hms_opt(hour, minute, 0)?;
     // On the day of a DST switch a local time can be ambiguous or missing - the earliest matching
     // instant is the safe choice for the start as well as for the end of a window.

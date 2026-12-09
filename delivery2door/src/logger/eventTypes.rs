@@ -89,6 +89,8 @@ pub enum LogEventType {
     DeliveryNotUsable,
     #[strum(serialize = "packageDelivered", message = "Package delivered")]
     PackageDelivered,
+    #[strum(serialize = "itemTrashed", message = "Delivered mail moved to trash")]
+    ItemTrashed,
     // ------- Doorbell events -------
     #[strum(serialize = "ruleCreated", message = "Door rule created")]
     RuleCreated,
@@ -120,7 +122,8 @@ impl LogEventType {
             | LogEventType::DeliveryWindowChanged
             | LogEventType::DeliveryDone
             | LogEventType::DeliveryNotUsable
-            | LogEventType::PackageDelivered => LogSource::Delivery,
+            | LogEventType::PackageDelivered
+            | LogEventType::ItemTrashed => LogSource::Delivery,
             LogEventType::RuleCreated
             | LogEventType::RuleUpdated
             | LogEventType::RuleDeleted

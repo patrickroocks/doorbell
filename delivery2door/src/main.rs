@@ -137,6 +137,7 @@ async fn main() -> std::process::ExitCode {
         processedItems.clone(),
         reconciler.clone(),
         pollStatus.clone(),
+        logTx.clone(),
         cancelNotify.clone(),
     );
     let pollTask = tokio::spawn(async move {

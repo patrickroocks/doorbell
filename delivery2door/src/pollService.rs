@@ -5,6 +5,7 @@ use crate::crawlers::createCrawler;
 use crate::crawlers::deliveryWindow::WindowRules;
 use crate::deliveries::processedItemStore::{ProcessedItem, ProcessedItemStore, SourcePosition};
 use crate::deliveries::reconciler::{AnnouncementOrigin, SharedReconciler};
+use crate::logger::eventTypes::{LogEvent, LogEventType};
 use crate::sources::createSource;
 use crate::sources::source::{FetchedItems, Source};
 use crate::util::notifyWithState::NotifyWithState;
@@ -13,8 +14,12 @@ use chrono::{DateTime, Duration as ChronoDuration, Local};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info};
+
+/// How long deliveries and processed mails are kept in the database. The service log has its own
+/// retention, `logRetentionDays`.
+const RETENTION_DAYS: u32 = 30;
 
 /// When the poll service last ran and when it runs next, shared with the HTTP layer - which can
 /// also ask for a poll right now.
@@ -81,15 +86,19 @@ again, which is intended for now.
 
 Arguments:
 - cfg: The global config
+- logTx: The service log, for mails moved to the trash.
 - cancelNotify: Notification for cancellation, so a running service can be shut down between polls.
 */
 pub struct PollService {
     sources: Vec<Box<dyn Source>>,
     crawlers: HashMap<String, Box<dyn Crawler>>,
     queryInterval: Duration,
+    /// Deliveries and processed items older than this are deleted, see `RETENTION_DAYS`.
+    retention: ChronoDuration,
     processedItems: ProcessedItemStore,
     reconciler: SharedReconciler,
     pollStatus: PollStatus,
+    logTx: mpsc::Sender<LogEvent>,
     cancelNotify: Arc<NotifyWithState>,
 }
 
@@ -99,6 +108,7 @@ impl PollService {
         processedItems: ProcessedItemStore,
         reconciler: SharedReconciler,
         pollStatus: PollStatus,
+        logTx: mpsc::Sender<LogEvent>,
         cancelNotify: Arc<NotifyWithState>,
     ) -> Self {
         // Crawlers are built once - a broken pattern is a config error and must not be discovered on
@@ -116,13 +126,20 @@ impl PollService {
 
         let sources: Vec<Box<dyn Source>> = cfg.sources.iter().map(|source| createSource(source, processedItems.clone())).collect();
 
+        // A processed mail must not be forgotten while a source still searches that far back - it
+        // would be downloaded and processed again.
+        let longestLookBack = cfg.sources.iter().map(|source| source.lookBackDays() + 1).max().unwrap_or(0);
+        let retentionDays = RETENTION_DAYS.max(longestLookBack);
+
         PollService {
             sources,
             crawlers,
             queryInterval: Duration::from_secs(cfg.general.queryIntervalSeconds),
+            retention: ChronoDuration::days(retentionDays as i64),
             processedItems,
             reconciler,
             pollStatus,
+            logTx,
             cancelNotify,
         }
     }
@@ -169,11 +186,15 @@ impl PollService {
                 continue;
             }
             info!("{}: {} new item(s)", source.name(), items.len());
+            let mut toTrash: Vec<&CrawlItem> = Vec::new();
 
             for item in items {
                 // Every crawler of the source sees every item: one folder can hold the announcements
                 // of several carriers, and only the crawler whose identifier matches reports anything.
                 let mut deliveryIds: Vec<String> = Vec::new();
+                // Whether the item goes to the trash: only if everything in it is a delivery report
+                // of a crawler that asks for it. `None` while no crawler has reported anything.
+                let mut trashItem: Option<bool> = None;
                 for crawlerName in source.crawlerNames() {
                     // Existence of the crawlers is validated when the config is read.
                     let Some(crawler) = self.crawlers.get(crawlerName) else {
@@ -185,6 +206,8 @@ impl PollService {
                     if announcements.is_empty() {
                         continue;
                     }
+                    let onlyDelivered = crawler.deletesDeliveredItems() && announcements.iter().all(|a| a.delivered);
+                    trashItem = Some(trashItem.unwrap_or(true) && onlyDelivered);
                     for announcement in &announcements {
                         let window = match (&announcement.window, announcement.delivered) {
                             (_, true) => "delivered".to_string(),
@@ -214,6 +237,8 @@ impl PollService {
                         crawlerName: crawler.name(),
                         namePrefix: crawler.namePrefix(),
                         itemDescription: &item.description,
+                        itemTitle: &item.title,
+                        itemSender: &item.sender,
                         sentAt: item.sentAt,
                     };
                     self.reconciler.handleAnnouncements(&origin, &announcements, Local::now()).await;
@@ -232,7 +257,14 @@ impl PollService {
                 }
                 self.recordProcessed(source.name(), item, deliveryIds);
                 itemCount += 1;
+                if trashItem == Some(true) {
+                    toTrash.push(item);
+                }
             }
+
+            // After the items are recorded: a mail that is gone can never be processed again, so it
+            // has to be settled first.
+            self.moveToTrash(source.as_ref(), &toTrash, fetched.generation).await;
 
             // Only now, with every item of this source durably recorded, the source may skip them
             // next time. A crash in between costs one more download, never a lost mail.
@@ -241,12 +273,54 @@ impl PollService {
 
         // Deliveries whose window has passed are closed, so their mails can never bring them back.
         self.reconciler.closePassedDeliveries(Local::now()).await;
+        self.deleteOldEntries();
+        // Everything this cycle did to the rules goes out as one message per sink.
+        self.reconciler.sendNotifications(Local::now()).await;
 
         self.pollStatus.record(Local::now(), self.queryInterval);
         info!(
             "Poll cycle finished: {} new item(s), {} delivery id(s) in them",
             itemCount, deliveryCount
         );
+    }
+
+    /// Keeps the database to the recent past: deliveries whose windows ended and mails processed
+    /// longer than the retention ago are deleted. The service log is not touched.
+    fn deleteOldEntries(&self) {
+        let cutoff = Local::now() - self.retention;
+        let packages = self.reconciler.forgetEndedBefore(cutoff);
+        let items = self.processedItems.deleteProcessedBefore(cutoff);
+        if packages > 0 || items > 0 {
+            info!(
+                "Deleted {} delivery package(s) and {} processed item(s) older than {} days",
+                packages,
+                items,
+                self.retention.num_days()
+            );
+        }
+    }
+
+    /// Moves the delivery reports of a source to its trash. A failure is logged and nothing else: the
+    /// mails were processed, they only stay where they are.
+    async fn moveToTrash(&self, source: &dyn Source, items: &[&CrawlItem], generation: Option<u32>) {
+        if items.is_empty() {
+            return;
+        }
+        match source.moveToTrash(items, generation).await {
+            Ok(_) => {
+                for item in items {
+                    self.logEvent(LogEventType::ItemTrashed, format!("{}: {}", source.name(), item.description)).await;
+                }
+            }
+            Err(e) => {
+                error!("{}: {}", source.name(), e);
+                self.logEvent(LogEventType::SourceFailed, format!("{}: {}", source.name(), e)).await;
+            }
+        }
+    }
+
+    async fn logEvent(&self, eventType: LogEventType, details: String) {
+        self.logTx.send(LogEvent::new(eventType, details)).await.unwrap_or_default();
     }
 
     /// Remembers an item as processed, so neither its body nor its content is ever fetched again.

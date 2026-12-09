@@ -122,7 +122,6 @@ struct DeliveriesModel<'a> {
     base: &'a BaseTemplateFields,
     deliveries: Vec<DeliveryDisplayRow>,
     processed: Vec<ProcessedDisplayRow>,
-    processed_limit: u32,
     sources: Vec<SourceRow>,
 }
 
@@ -251,7 +250,6 @@ impl HtmlModel {
         &mut self,
         announcements: Vec<DeliveryAnnouncement>,
         processed: Vec<ProcessedItem>,
-        processedLimit: u32,
         sourceNames: Vec<String>,
     ) -> axum::response::Html<String> {
         self.setPageTitle("Deliveries");
@@ -260,9 +258,11 @@ impl HtmlModel {
         for a in &announcements {
             *packageCounts.entry(a.deliveryId.clone()).or_default() += 1;
         }
+        let now = Local::now();
         let deliveries: Vec<DeliveryDisplayRow> = announcements
             .into_iter()
             .map(|a| DeliveryDisplayRow {
+                rule_id: ruleLabel(&a, now),
                 delivery_id: packageLabel(&a.deliveryId, a.packageNo, packageCounts[&a.deliveryId]),
                 products: productSummary(&a.products),
                 product_titles: a
@@ -274,8 +274,6 @@ impl HtmlModel {
                 window: a.window.to_string(),
                 state: a.state.to_string(),
                 active: a.state == AnnouncementState::Active,
-                // A delivery whose rule could not be created, e.g. while the doorbell service is down.
-                rule_id: a.ruleId.map_or_else(|| "<none>".to_string(), |id| id.to_string()),
                 source_name: a.sourceName,
                 crawler_name: a.crawlerName,
                 first_seen: a.firstSeen.format(TIME_FORMAT).to_string(),
@@ -295,7 +293,6 @@ impl HtmlModel {
             base: &self.baseFields,
             deliveries,
             processed: processedRows,
-            processed_limit: processedLimit,
             sources: sourceNames.into_iter().map(|name| SourceRow { name }).collect(),
         };
         self.renderedOutput = Some(model.render().unwrap_or_default());
@@ -341,5 +338,69 @@ fn productSummary(products: &[PackageProduct]) -> String {
         products.len().to_string()
     } else {
         format!("{} ({} delivered)", products.len(), delivered)
+    }
+}
+
+/// What the "Rule" column says about the rule of a package.
+///
+/// Only a package that is still to come has a rule on the door: its id, or "not created" if the
+/// doorbell service could not be reached. Every other rule is gone - deleted by this service when the
+/// package arrived or its products moved to another one, or by the doorbell itself at the end of its
+/// window (`deleteAtEnd`), which is trusted rather than asked. The id is still stored for a late
+/// package, which a later mail can bring back with the same rule, but the door no longer has it.
+fn ruleLabel(announcement: &DeliveryAnnouncement, now: DateTime<Local>) -> String {
+    let upcoming = announcement.state == AnnouncementState::Active && announcement.window.to > now;
+    match (upcoming, announcement.ruleId) {
+        (true, Some(ruleId)) => ruleId.to_string(),
+        (true, None) => "not created".to_string(),
+        (false, _) => "deleted".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crawlers::deliveryWindow::DeliveryWindow;
+    use chrono::TimeZone;
+
+    fn at(day: u32, hour: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap()
+    }
+
+    fn package(state: AnnouncementState, ruleId: Option<i64>) -> DeliveryAnnouncement {
+        DeliveryAnnouncement {
+            deliveryId: "305-8710311-8675537".to_string(),
+            packageNo: 1,
+            sourceName: "mail".to_string(),
+            crawlerName: "amazon-mail".to_string(),
+            ruleId,
+            window: DeliveryWindow {
+                from: at(9, 8),
+                to: at(9, 20),
+            },
+            state,
+            products: Vec::new(),
+            firstSeen: at(8, 9),
+            lastUpdated: at(8, 9),
+            announcedAt: at(8, 9),
+        }
+    }
+
+    #[test]
+    fn anUpcomingPackageShowsItsRuleOrThatItIsMissing() {
+        assert_eq!(ruleLabel(&package(AnnouncementState::Active, Some(21)), at(9, 12)), "21");
+        assert_eq!(ruleLabel(&package(AnnouncementState::Active, None), at(9, 12)), "not created");
+    }
+
+    #[test]
+    fn everyOtherRuleIsDeleted() {
+        // Deleted by us on delivery, or when its products moved to another package.
+        assert_eq!(ruleLabel(&package(AnnouncementState::Delivered, None), at(9, 12)), "deleted");
+        assert_eq!(ruleLabel(&package(AnnouncementState::Done, None), at(9, 12)), "deleted");
+        // Deleted by the doorbell at the end of the window, even though the id is still stored.
+        assert_eq!(ruleLabel(&package(AnnouncementState::Expired, Some(21)), at(9, 21)), "deleted");
+        assert_eq!(ruleLabel(&package(AnnouncementState::Done, Some(20)), at(10, 9)), "deleted");
+        // Over, but not closed yet by the poll cycle.
+        assert_eq!(ruleLabel(&package(AnnouncementState::Active, Some(21)), at(9, 21)), "deleted");
     }
 }

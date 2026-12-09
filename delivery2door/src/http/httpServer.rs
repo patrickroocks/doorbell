@@ -25,9 +25,6 @@ use tower_cookies::{CookieManagerLayer, Cookies};
 use tower_http::services::ServeDir;
 use tracing::{error, info};
 
-/// How many of the processed items the deliveries page shows.
-const PROCESSED_ITEMS_SHOWN: u32 = 50;
-
 /*
 HttpServer implementation
 -------------------------
@@ -169,7 +166,11 @@ impl HttpServer {
         // request must not block the pages.
         let (client, startTime, doorbellUrl) = {
             let state = state.lock().await;
-            (state.ruleApiClient.clone(), state.serviceStartTime, state.cfg.doorbell.baseUrl.clone())
+            (
+                state.ruleApiClient.clone(),
+                state.serviceStartTime,
+                state.cfg.doorbell.baseUrl.clone(),
+            )
         };
         Json(ServiceStateResponse {
             serviceStartTime: formatLocal(startTime),
@@ -250,12 +251,7 @@ impl HttpServer {
             return htmlModel.getRenderedOutput();
         }
         let sourceNames = state.cfg.sources.iter().map(|source| source.describe()).collect();
-        htmlModel.renderDeliveriesPage(
-            state.announcements.all(),
-            state.processedItems.recentItems(PROCESSED_ITEMS_SHOWN),
-            PROCESSED_ITEMS_SHOWN,
-            sourceNames,
-        )
+        htmlModel.renderDeliveriesPage(state.announcements.all(), state.processedItems.allItems(), sourceNames)
     }
 
     async fn showServiceLogPage(

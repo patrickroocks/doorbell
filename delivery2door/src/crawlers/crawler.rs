@@ -38,4 +38,8 @@ pub trait Crawler: Send + Sync {
     /// All announcements found in the item. One document announces one delivery window but may
     /// mention several delivery ids, which then share that window.
     fn findAnnouncements(&self, item: &CrawlItem) -> Vec<DeliveryAnnouncement>;
+
+    /// Whether an item that only reports delivered packages is moved to the trash after processing,
+    /// see `deleteOrderDeliveredMails`.
+    fn deletesDeliveredItems(&self) -> bool;
 }

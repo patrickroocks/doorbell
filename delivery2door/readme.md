@@ -69,8 +69,8 @@ a block means, `reconciler.rs` carries it out:
   processed by send time, not by UID, for the same reason.
 * A package whose window passes without a delivery report is **expired**, not done: Amazon is late
   now and then, and a later mail with a window still ahead brings its rule back. **Delivered** is final.
-* Deleting a rule because the package was delivered sends a notification (`bodyDeliveryDone`), with
-  the number of rules still active for the same order (`{remainingRulesCount}`).
+* Deleting a rule because the package was delivered sends a notification (`bodyDeliveryDone`), which
+  says how far the order is (`{deliveryStatus}`, e.g. "2 of 3 packages received for this delivery").
 
 ### Fetching only what is new
 
@@ -227,6 +227,10 @@ the two do not span anything, since that would refuse every announcement.
   only the crawler whose `deliveryIdentifier` matches reports anything. Do **not** configure two
   sources on the same folder instead: they share the record of what has already been processed and
   would skip each other's mails.
+* `trashFolder` - optional, where the mails of a crawler with `deleteOrderDeliveredMails` go. Without
+  it the mailbox the server marks as `\Trash` (RFC 6154) is used, else one named `Trash` or
+  `Papierkorb`. The move is an IMAP `UID MOVE`; a server without `MOVE` gets copy, `\Deleted` and a
+  `UID EXPUNGE` of exactly these mails.
 * Port `993` connects with TLS, every other port with STARTTLS. A server offering neither is an
   error - the login never falls back to plaintext.
 
@@ -286,6 +290,10 @@ the two do not span anything, since that would refuse every announcement.
   * `receiver` - the receiver line a block must carry, e.g. `Patrick - Musterstadt`. Blocks for anybody
     else are skipped, even in the same mail or the same order - they are not for this door. Dashes,
     whitespace and case are not compared (the mail writes an en dash). Without it every block counts.
+  * `deleteOrderDeliveredMails` - default `false`. A mail in which every block is a delivery report
+    (Amazon's "Zugestellt" mail) is moved to the trash folder of the mailbox once it is processed - it
+    is only noise in the inbox. A mail that also announces a package, or has no block for `receiver`,
+    stays. Every move is in the service log ("Delivered mail moved to trash").
 
   In block mode only the mail's `text/plain` part is read: it is linear and free of markup, while the
   HTML part puts tables, spans and invisible characters between the words. A mail without a plain
@@ -301,9 +309,26 @@ Every sink gets a `subject` and two body templates:
 Placeholders, in all three: `{event}` (`created`, `moved`, `deleted`), `{carrier}`, `{trackingNumber}`
 (with the package number if the order has several), `{deliveryDate}`, `{deliveryWindow}`,
 `{previousWindow}`, `{previousWindowNote}` (" (previously ...)" for a moved rule, else empty),
-`{ruleId}`, `{ruleName}`, `{source}`, `{doorbellServerAddress}` and `{remainingRulesCount}` (how many
-other rules of the same order are still active, 0 for a delivery that is not split into packages). An
-unknown placeholder stops the service at startup.
+`{ruleId}`, `{ruleName}`, `{source}`, `{itemTitle}`, `{itemSender}`, `{itemDate}` (subject, sender and
+send time of the mail that caused the notification - for a deleted rule the delivery report) and
+`{remainingRulesCount}` (how many other rules of the same order are still active, 0 for a delivery that
+is not split into packages), `{partialFlag}` (`"partially "`, with the trailing space, if other
+packages of the order are still on their way, else empty - for `has been {partialFlag}completed`),
+`{packagesDelivered}` and `{packagesTotal}` (packages of the order received, and all of them) and
+`{deliveryStatus}` ("This delivery is completed", or "2 of 3 packages received for this delivery").
+The last four are only set for a deleted rule.
+An unknown placeholder stops the service at startup.
+
+All notifications of one poll cycle go out as **one mail** per sink: the subject is rendered for the
+first notification, with " (+N more)" if there are more, and the body holds the rendered body of each
+notification, separated by an empty line.
+
+Every mail ends with two parts that are not templates:
+
+* `Next active delivery window: ...` - when the door opens next, over the rules of all deliveries:
+  `None`, `Currently, active until 2026-12-10 20:00`, or the next window such as
+  `2026-12-10 08:00 - 2026-12-10 20:00`. Overlapping windows count as one.
+* A signature with version and build time, the same as the footer of the web UI.
 
 ### Supported carriers
 
@@ -344,7 +369,8 @@ packages as blocks, so the crawler runs in block mode, see [Packages](#packages-
     "deliveryDateFuture": ["Ankunft {Weekday}", "Zustellung: {Weekday}"],
     "deliveredMarker": "\\bzugestellt\\b",
     "productLine": "(?m)^\\* (.+)$",
-    "quantityLine": "Menge: (\\d+)"
+    "quantityLine": "Menge: (\\d+)",
+    "deleteOrderDeliveredMails": true
 }
 ```
 
@@ -360,8 +386,9 @@ On `http://localhost:<httpPort>`, login with one of the configured `users`:
   been looked at, and the `configVersion` of the loaded config. **Poll mails now** starts a poll
   cycle right away instead of waiting for `queryIntervalSeconds`.
 * **Deliveries** - one row per package with its window, products (titles on hover), state and rule
-  id - `<none>` if the doorbell service could not be reached; the next mail about the package tries
-  again. States: `active`, `expired` (window passed without a delivery report), `delivered` and
+  id. The rule id only shows while the package is still to come - `not created` if the doorbell
+  service could not be reached (the next mail about the package tries again). Every other row says
+  `deleted`: removed on delivery, or by the doorbell itself at the end of the window. States: `active`, `expired` (window passed without a delivery report), `delivered` and
   `done`. Below it the mails
   that were looked at, including the ones with no delivery id in them. Per source a **Re-scan**
   button, which forgets its processed items, its read position and its deliveries so the next poll
@@ -373,7 +400,10 @@ On `http://localhost:<httpPort>`, login with one of the configured `users`:
 
 Created on the first start, `.gitignore`d:
 
-* `data/deliveries.sqlite` - processed items, source positions and the delivery-to-rule mapping
+* `data/deliveries.sqlite` - processed items, source positions and the delivery-to-rule mapping.
+  Kept for 30 days: after every poll cycle, deliveries whose windows all ended longer ago and mails
+  processed longer ago are deleted - never less than `lookBackDays` + 1, so a forgotten mail is out of
+  the search and cannot be processed again. The service log keeps its own `logRetentionDays`.
 * `data/serviceLog.sqlite` - the service log
 * `data/sessions.json` - web UI sessions
 

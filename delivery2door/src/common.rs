@@ -78,6 +78,10 @@ pub struct CrawlItem {
     pub sequence: Option<u32>,
     /// Human readable one-liner for log output, e.g. subject and sender of a mail.
     pub description: String,
+    /// Title of the document - the subject of a mail. For notifications, so the reader can find it.
+    pub title: String,
+    /// Who sent the document - the `From` header of a mail. For notifications as well.
+    pub sender: String,
     /// When the document was sent by its origin - the `Date` header for a mail.
     ///
     /// This is the reference time for every date the document announces: "heute" means the day it was

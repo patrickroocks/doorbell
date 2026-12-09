@@ -53,8 +53,8 @@
             "from": "doorbell@example.com",
             "to": "me@example.com",
             "subject": "[Doorbell] Tracking notification: {carrier} - {trackingNumber}",
-            "bodyDeliveryExpected": "Delivery for {carrier} tracking number {trackingNumber} is expected to arrive on {deliveryDate}, {deliveryWindow}\nAutoBuzz-Rule \"{ruleName}\" (id {ruleId}) was created in Doorbell-Server: {doorbellServerAddress}\nFound in: {source}",
-            "bodyDeliveryDone": "Delivery for {carrier} tracking number {trackingNumber} has been (partially) completed\nAutoBuzz-Rule \"{ruleName}\" (id {ruleId}) was removed in Doorbell-Server: {doorbellServerAddress}. Remaining active rules for this delivery: {remainingRulesCount}."
+            "bodyDeliveryExpected": "Delivery for {carrier} tracking number {trackingNumber} is expected to arrive on {deliveryDate}, {deliveryWindow}\nAutoBuzz-Rule \"{ruleName}\" (id {ruleId}) was created in Doorbell-Server.\nFound in: {source}, \"{itemTitle}\" from {itemSender}, {itemDate}",
+            "bodyDeliveryDone": "Delivery for {carrier} tracking number {trackingNumber} has been {partialFlag}completed\nAutoBuzz-Rule \"{ruleName}\" (id {ruleId}) was removed in Doorbell-Server. {deliveryStatus}\nFound in: {source}, \"{itemTitle}\" from {itemSender}, {itemDate}."
         }
     ],
     "crawlers": {

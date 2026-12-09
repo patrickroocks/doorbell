@@ -1,8 +1,10 @@
 {% extends "base.html" %}
 {% block content %}
 
+<h2>Mapping of delivery Announcements to Rules</h2>
+
 <p class="ServerLogInfo">
-    One door rule per package (or for the entire order if now split into packages was detected).
+    One door rule per package (or for the entire order if no split into packages was detected). Last 30 days.
 </p>
 
 <div class="TableScroll">
@@ -44,10 +46,10 @@
     </table>
 </div>
 
-<h2>Mails looked at</h2>
+<h2>Analyzed Mails</h2>
 
 <p class="ServerLogInfo">
-    Processed mails.
+    Processed mails in the last 30 days.
 </p>
 
 <div class="TableScroll">

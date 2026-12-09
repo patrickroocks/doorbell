@@ -1,5 +1,10 @@
 # Changelog
 
+### Delivery2Door version 0.1.2, 2026-12-09
+
+- Batch processing of delivery announcements
+- Deleting order completion mails automatically
+
 ### Server version 0.3.2, 2026-12-07
 
 - The ngrok config moved to config file

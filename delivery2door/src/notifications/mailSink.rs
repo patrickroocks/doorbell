@@ -1,8 +1,10 @@
+use crate::common::AppInfo;
 use crate::configStore::{MailSecurity, MailSinkConfig};
 use crate::notifications::notifier::DeliveryEvent;
-use crate::notifications::sink::{NotificationSink, SendFuture, SinkError};
-use crate::notifications::template::{NotificationValues, render};
+use crate::notifications::sink::{Notification, NotificationSink, SendFuture, SinkError};
+use crate::notifications::template::render;
 
+use chrono::{Datelike, Local};
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -10,8 +12,9 @@ use tracing::debug;
 
 /// Notification sink that sends a mail over SMTP.
 ///
-/// The transport is built once and reused: `AsyncSmtpTransport` holds a connection pool, so a burst
-/// of announcements in one poll cycle does not open a new connection per mail.
+/// All notifications of a poll cycle go out as one mail, so an order split into several packages does
+/// not flood the inbox. The transport is built once and reused: `AsyncSmtpTransport` holds a
+/// connection pool.
 pub struct MailSink {
     cfg: MailSinkConfig,
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -43,15 +46,9 @@ impl MailSink {
         })
     }
 
-    /// Builds the mail from the templates and the values of this notification.
-    fn buildMessage(&self, event: DeliveryEvent, values: &NotificationValues) -> Result<Message, SinkError> {
-        let subject = render(&self.cfg.subject, values).map_err(|e| SinkError::Message(format!("subject: {}", e)))?;
-        let bodyTemplate = match event {
-            DeliveryEvent::RuleCreated | DeliveryEvent::RuleMoved => &self.cfg.bodyDeliveryExpected,
-            DeliveryEvent::RuleDeleted => &self.cfg.bodyDeliveryDone,
-        };
-        let body = render(bodyTemplate, values).map_err(|e| SinkError::Message(format!("body: {}", e)))?;
-
+    /// Builds the mail from the templates and the notifications of this poll cycle.
+    fn buildMessage(&self, notifications: &[Notification], footer: &str) -> Result<Message, SinkError> {
+        let (subject, body) = composeMail(&self.cfg, notifications, footer)?;
         Message::builder()
             .from(self.cfg.from.parse().map_err(|e| SinkError::Message(format!("from \"{}\": {}", self.cfg.from, e)))?)
             .to(self.cfg.to.parse().map_err(|e| SinkError::Message(format!("to \"{}\": {}", self.cfg.to, e)))?)
@@ -63,18 +60,148 @@ impl MailSink {
     }
 }
 
+/// Subject and body of the one mail of a poll cycle.
+///
+/// The subject is rendered for the first notification; with more than one it says how many more the
+/// mail carries. The body has the rendered body of every notification, with an empty line between
+/// them so each one stands on its own, the footer after another empty line, and the signature.
+fn composeMail(cfg: &MailSinkConfig, notifications: &[Notification], footer: &str) -> Result<(String, String), SinkError> {
+    let first = notifications.first().ok_or_else(|| SinkError::Message("no notification to send".to_string()))?;
+    let mut subject = render(&cfg.subject, &first.values).map_err(|e| SinkError::Message(format!("subject: {}", e)))?;
+    if notifications.len() > 1 {
+        subject.push_str(&format!(" (+{} more)", notifications.len() - 1));
+    }
+
+    let mut bodies = Vec::with_capacity(notifications.len());
+    for notification in notifications {
+        let bodyTemplate = match notification.event {
+            DeliveryEvent::RuleCreated | DeliveryEvent::RuleMoved => &cfg.bodyDeliveryExpected,
+            DeliveryEvent::RuleDeleted => &cfg.bodyDeliveryDone,
+        };
+        let body = render(bodyTemplate, &notification.values).map_err(|e| SinkError::Message(format!("body: {}", e)))?;
+        // A template ending in a line break would otherwise widen the gap to the next one.
+        bodies.push(body.trim_end().to_string());
+    }
+    if !footer.is_empty() {
+        bodies.push(footer.to_string());
+    }
+    Ok((subject, format!("{}\n\n{}", bodies.join("\n\n"), signature())))
+}
+
+/// The mail signature, the same lines as the footer of the web UI. "-- " with its trailing space is
+/// the signature separator mail clients recognize (RFC 3676), so they can show it greyed out.
+fn signature() -> String {
+    format!(
+        "-- \n{} - \u{a9} {} Patrick Roocks\n{}",
+        AppInfo::getNameAndVersion(),
+        Local::now().year(),
+        AppInfo::getBuildTimeInfo()
+    )
+}
+
 impl NotificationSink for MailSink {
     fn name(&self) -> &str {
         &self.cfg.name
     }
 
-    fn send(&self, event: DeliveryEvent, values: &NotificationValues) -> SendFuture<'_> {
-        let message = self.buildMessage(event, values);
+    fn send(&self, notifications: &[Notification], footer: &str) -> SendFuture<'_> {
+        let message = self.buildMessage(notifications, footer);
         Box::pin(async move {
             let message = message?;
             self.transport.send(message).await.map_err(|e| SinkError::Send(e.to_string()))?;
             debug!("Sink {}: mail sent to {}", self.cfg.name, self.cfg.to);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifications::template::NotificationValues;
+
+    fn testConfig() -> MailSinkConfig {
+        MailSinkConfig {
+            name: "test".to_string(),
+            server: "localhost".to_string(),
+            port: 25,
+            user: String::new(),
+            pass: String::new(),
+            security: MailSecurity::None,
+            from: "doorbell@example.com".to_string(),
+            to: "me@example.com".to_string(),
+            subject: "[Doorbell] {carrier} - {trackingNumber}".to_string(),
+            bodyDeliveryExpected: "Rule {event} for {trackingNumber}\nFound in: {source}, \"{itemTitle}\" from {itemSender}, {itemDate}\n"
+                .to_string(),
+            bodyDeliveryDone: "Rule deleted for {trackingNumber}".to_string(),
+        }
+    }
+
+    fn notification(event: DeliveryEvent, trackingNumber: &str) -> Notification {
+        let values = NotificationValues::new()
+            .set(
+                "event",
+                if event == DeliveryEvent::RuleCreated {
+                    "created"
+                } else {
+                    "deleted"
+                },
+            )
+            .set("carrier", "Amazon")
+            .set("trackingNumber", trackingNumber)
+            .set("source", "mail[imap.example.com/Inbox]")
+            .set("itemTitle", "In Zustellung")
+            .set("itemSender", "shipment-tracking@amazon.de")
+            .set("itemDate", "2026-12-09 11:38");
+        Notification { event, values }
+    }
+
+    #[test]
+    fn oneNotificationIsOneMailAsBefore() {
+        let (subject, body) = composeMail(&testConfig(), &[notification(DeliveryEvent::RuleCreated, "302-1 (1)")], "").unwrap();
+        assert_eq!(subject, "[Doorbell] Amazon - 302-1 (1)");
+        assert_eq!(
+            body,
+            format!(
+                "Rule created for 302-1 (1)\nFound in: mail[imap.example.com/Inbox], \"In Zustellung\" from \
+                 shipment-tracking@amazon.de, 2026-12-09 11:38\n\n{}",
+                signature()
+            )
+        );
+    }
+
+    #[test]
+    fn aPollCycleSendsAllItsNotificationsInOneMail() {
+        let notifications = [
+            notification(DeliveryEvent::RuleCreated, "302-1 (1)"),
+            notification(DeliveryEvent::RuleDeleted, "302-1 (2)"),
+            notification(DeliveryEvent::RuleCreated, "302-1 (3)"),
+        ];
+        let footer = "Next active delivery window: 2026-12-10 08:00 - 2026-12-10 20:00";
+        let (subject, body) = composeMail(&testConfig(), &notifications, footer).unwrap();
+        assert_eq!(subject, "[Doorbell] Amazon - 302-1 (1) (+2 more)");
+        let parts: Vec<&str> = body.split("\n\n").collect();
+        assert_eq!(parts.len(), 5, "{}", body);
+        assert!(parts[0].starts_with("Rule created for 302-1 (1)\n"), "{}", parts[0]);
+        // Each notification gets the body of its own event.
+        assert_eq!(parts[1], "Rule deleted for 302-1 (2)");
+        assert!(parts[2].starts_with("Rule created for 302-1 (3)\n"), "{}", parts[2]);
+        // The footer after an empty line of its own, then the signature.
+        assert_eq!(parts[3], footer);
+        assert_eq!(parts[4], signature());
+    }
+
+    #[test]
+    fn theSignatureIsTheWebUiFooter() {
+        let lines: Vec<String> = signature().lines().map(str::to_string).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "-- ");
+        assert!(
+            lines[1].starts_with(&format!("Delivery2Door v{} - \u{a9} ", AppInfo::VERSION)),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].ends_with(" Patrick Roocks"), "{}", lines[1]);
+        assert!(lines[2].starts_with("Build time: "), "{}", lines[2]);
     }
 }

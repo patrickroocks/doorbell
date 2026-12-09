@@ -28,13 +28,21 @@ impl fmt::Display for SinkError {
 /// object-safe.
 pub type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>>;
 
+/// One notification of a poll cycle: what happened, and the values its templates are filled with.
+pub struct Notification {
+    pub event: DeliveryEvent,
+    pub values: NotificationValues,
+}
+
 /// Somewhere a notification can be delivered to - a mail account today, more later.
 pub trait NotificationSink: Send + Sync {
     /// Identifies the sink in the log.
     fn name(&self) -> &str;
 
-    /// Delivers one notification. Failing must not stop anything else: the caller only logs it.
+    /// Delivers the notifications of one poll cycle as a single message, in the order given, followed
+    /// by `footer` - plain text about the state of the door, not from a template. Never called with
+    /// an empty slice. Failing must not stop anything else: the caller only logs it.
     ///
     /// The event picks the text: a sink may word an expected delivery differently from a done one.
-    fn send(&self, event: DeliveryEvent, values: &NotificationValues) -> SendFuture<'_>;
+    fn send(&self, notifications: &[Notification], footer: &str) -> SendFuture<'_>;
 }

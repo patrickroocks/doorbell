@@ -161,12 +161,13 @@ impl ProcessedItemStore {
 
     // --------------------------- Reads (database) ---------------------------
 
-    /// The most recently processed items, newest first, for the web UI. Read from the database
-    /// because only the ids are kept in memory - the details are only needed by the UI.
-    pub fn recentItems(&self, limit: u32) -> Vec<ProcessedItem> {
+    /// All processed items, newest first, for the web UI - the retention keeps them to the last 30
+    /// days. Read from the database because only the ids are kept in memory - the details are only
+    /// needed by the UI.
+    pub fn allItems(&self) -> Vec<ProcessedItem> {
         let sql = format!(
             "SELECT {ITEM_ID_COL}, {SOURCE_COL}, {SEQUENCE_COL}, {DESCRIPTION_COL}, {PROCESSED_AT_COL}, {DELIVERY_IDS_COL} \
-             FROM {ITEMS_TABLE} ORDER BY {PROCESSED_AT_COL} DESC, {SEQUENCE_COL} DESC LIMIT ?1"
+             FROM {ITEMS_TABLE} ORDER BY {PROCESSED_AT_COL} DESC, {SEQUENCE_COL} DESC"
         );
         let inner = self.inner.lock().unwrap();
         let mut stmt = match inner.connection.prepare(&sql) {
@@ -176,7 +177,7 @@ impl ProcessedItemStore {
                 return Vec::new();
             }
         };
-        let rows = stmt.query_map(rusqlite::params![limit], |row| {
+        let rows = stmt.query_map([], |row| {
             let processedAt: i64 = row.get(4)?;
             let deliveryIds: String = row.get(5)?;
             Ok(ProcessedItem {
@@ -251,6 +252,26 @@ impl ProcessedItemStore {
                 inner.positions.insert(sourceName.to_string(), position);
             }
             Err(e) => error!("Failed to store the position of source {}: {}", sourceName, e),
+        }
+    }
+
+    /// Drops the items processed before `cutoff`. Returns how many went.
+    ///
+    /// The caller has to keep `cutoff` before the source's `lookBackDays`: an item that is forgotten
+    /// but still searched would be downloaded and processed again.
+    pub fn deleteProcessedBefore(&self, cutoff: DateTime<Local>) -> usize {
+        let sql = format!("DELETE FROM {ITEMS_TABLE} WHERE {PROCESSED_AT_COL} < ?1");
+        let mut inner = self.inner.lock().unwrap();
+        match inner.connection.execute(&sql, rusqlite::params![cutoff.timestamp()]) {
+            Ok(0) => 0,
+            Ok(count) => {
+                inner.knownIds = Self::loadKnownIds(&inner.connection);
+                count
+            }
+            Err(e) => {
+                error!("Failed to delete old processed items: {}", e);
+                0
+            }
         }
     }
 
@@ -408,6 +429,19 @@ mod tests {
     fn localTime(day: u32, hour: u32) -> DateTime<Local> {
         let naive = NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(hour, 0, 0).unwrap();
         Local.from_local_datetime(&naive).earliest().unwrap()
+    }
+
+    #[test]
+    fn itemsProcessedBeforeTheCutoffAreForgotten() {
+        let store = storeCrawledBy(
+            "build",
+            &[("<old@x>", "mail", 1, localTime(1, 9)), ("<new@x>", "mail", 2, localTime(20, 9))],
+        );
+        assert_eq!(store.deleteProcessedBefore(localTime(10, 0)), 1);
+        assert!(!store.isKnown("<old@x>"));
+        assert!(store.isKnown("<new@x>"));
+        // The position is kept: the source still knows where it got to.
+        assert_eq!(store.position("mail").map(|p| p.highestSequence), Some(2));
     }
 
     /// A store in which `build` processed the items, each of them raising its source's position.

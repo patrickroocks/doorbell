@@ -29,7 +29,7 @@ pub struct NotificationValues {
 
 /// Every placeholder a template may contain. A template using anything else is a config error, which
 /// is reported at startup instead of silently leaving the word in the message.
-pub const PLACEHOLDERS: [&str; 12] = [
+pub const PLACEHOLDERS: [&str; 18] = [
     "event",
     "previousWindowNote",
     "carrier",
@@ -40,8 +40,14 @@ pub const PLACEHOLDERS: [&str; 12] = [
     "ruleId",
     "ruleName",
     "source",
-    "doorbellServerAddress",
+    "itemTitle",
+    "itemSender",
+    "itemDate",
     "remainingRulesCount",
+    "partialFlag",
+    "deliveryStatus",
+    "packagesDelivered",
+    "packagesTotal",
 ];
 
 fn knownPlaceholders() -> String {
@@ -103,7 +109,7 @@ mod tests {
             .set("deliveryDate", "2026-09-10")
             .set("deliveryWindow", "2026-09-10 13:15 - 2026-09-10 20:15")
             .set("ruleId", "23")
-            .set("doorbellServerAddress", "http://localhost:3001")
+            .set("ruleName", "Amazon 999-8887776-6665554")
     }
 
     #[test]
@@ -116,11 +122,11 @@ mod tests {
         );
 
         let body = "Delivery for {carrier} tracking number {trackingNumber} is expected to arrive on \
-                    {deliveryDate}\nCreated AutoBuzz-Rule in Doorbell-Server: {doorbellServerAddress}";
+                    {deliveryDate}\nAutoBuzz-Rule \"{ruleName}\" (id {ruleId}) was created in Doorbell-Server.";
         assert_eq!(
             render(body, &testValues()).unwrap(),
             "Delivery for Amazon tracking number 999-8887776-6665554 is expected to arrive on \
-             2026-09-10\nCreated AutoBuzz-Rule in Doorbell-Server: http://localhost:3001"
+             2026-09-10\nAutoBuzz-Rule \"Amazon 999-8887776-6665554\" (id 23) was created in Doorbell-Server."
         );
     }
 
@@ -128,9 +134,7 @@ mod tests {
     fn theEventTellsCreateAndMoveApart() {
         // The same template has to read correctly for both, so the verb is a value, not literal text.
         let created = testValues().set("event", "created").set("previousWindowNote", "");
-        let moved = testValues()
-            .set("event", "moved")
-            .set("previousWindowNote", " (previously 2026-09-11 08:00 - 2026-09-11 20:00)");
+        let moved = testValues().set("event", "moved").set("previousWindowNote", " (previously 2026-09-11 08:00 - 2026-09-11 20:00)");
         let template = "AutoBuzz-Rule {event}{previousWindowNote}";
         assert_eq!(render(template, &created).unwrap(), "AutoBuzz-Rule created");
         assert_eq!(

@@ -23,6 +23,7 @@ pub struct RegexCrawler {
     datePatterns: DatePatterns,
     windowRules: WindowRules,
     blocks: Option<BlockPatterns>,
+    deleteOrderDeliveredMails: bool,
 }
 
 /// Why a crawler could not be built from its config entry.
@@ -82,6 +83,7 @@ impl RegexCrawler {
             },
             windowRules,
             blocks,
+            deleteOrderDeliveredMails: cfg.deleteOrderDeliveredMails,
         })
     }
 
@@ -133,6 +135,10 @@ impl Crawler for RegexCrawler {
 
     fn namePrefix(&self) -> &str {
         &self.namePrefix
+    }
+
+    fn deletesDeliveredItems(&self) -> bool {
+        self.deleteOrderDeliveredMails
     }
 
     fn findAnnouncements(&self, item: &CrawlItem) -> Vec<DeliveryAnnouncement> {
@@ -246,6 +252,8 @@ mod tests {
             itemId: "<test@example.de>".to_string(),
             sequence: None,
             description: "test".to_string(),
+            title: "test".to_string(),
+            sender: "test@example.de".to_string(),
             sentAt,
             rawText: String::new(),
             decodedTexts: decodedTexts.iter().map(|t| t.to_string()).collect(),
@@ -329,6 +337,7 @@ mod tests {
             deliveredMarker: Some(r"\bzugestellt\b".to_string()),
             productLine: Some(r"(?m)^\* (.+)$".to_string()),
             quantityLine: Some(r"Menge: (\d+)".to_string()),
+            deleteOrderDeliveredMails: true,
         };
         RegexCrawler::new("amazon-mail", &cfg, testRules()).unwrap()
     }

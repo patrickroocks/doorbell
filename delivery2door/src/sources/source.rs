@@ -16,6 +16,8 @@ pub enum SourceError {
     Folder(String),
     /// The items themselves could not be read.
     Fetch(String),
+    /// Processed items could not be moved to the trash.
+    Trash(String),
 }
 
 impl fmt::Display for SourceError {
@@ -25,6 +27,7 @@ impl fmt::Display for SourceError {
             SourceError::Auth(msg) => write!(f, "authentication failed: {}", msg),
             SourceError::Folder(msg) => write!(f, "folder not accessible: {}", msg),
             SourceError::Fetch(msg) => write!(f, "fetching items failed: {}", msg),
+            SourceError::Trash(msg) => write!(f, "moving items to the trash failed: {}", msg),
         }
     }
 }
@@ -50,6 +53,9 @@ pub struct FetchedItems {
 /// rules out a plain `async fn` in the trait and makes this hand-boxed future necessary.
 pub type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<FetchedItems, SourceError>> + Send + 'a>>;
 
+/// The future returned by [`Source::moveToTrash`]: how many items were moved.
+pub type TrashFuture<'a> = Pin<Box<dyn Future<Output = Result<usize, SourceError>> + Send + 'a>>;
+
 /// A place that delivery announcements can be read from (a mail account today, more later).
 pub trait Source: Send + Sync {
     /// Short identification of the source for log messages.
@@ -63,4 +69,9 @@ pub trait Source: Send + Sync {
     /// cycle. Items already recorded in the `ProcessedItemStore` are not returned again - and, where
     /// the source's protocol allows it, not even transferred.
     fn fetchItems(&self) -> FetchFuture<'_>;
+
+    /// Moves processed items to the source's trash (a mail to the trash folder of its mailbox), so
+    /// they leave the place the user reads. `generation` is the one of the fetch that delivered the
+    /// items: if the source's numbering changed since, nothing is moved rather than the wrong items.
+    fn moveToTrash(&self, items: &[&CrawlItem], generation: Option<u32>) -> TrashFuture<'_>;
 }

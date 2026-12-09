@@ -1,13 +1,16 @@
 use crate::common::CrawlItem;
 use crate::configStore::MailSourceConfig;
 use crate::deliveries::processedItemStore::{ProcessedItemStore, SourcePosition};
-use crate::sources::source::{FetchFuture, FetchedItems, Source, SourceError};
+use crate::sources::source::{FetchFuture, FetchedItems, Source, SourceError, TrashFuture};
 
 use chrono::{DateTime, Duration, Local};
 use imap::types::Fetch;
+use imap_proto::NameAttribute;
 use mailparse::{MailHeaderMap, ParsedMail};
 use std::collections::HashSet;
 use tracing::{debug, info, warn};
+
+type ImapSession = imap::Session<imap::Connection>;
 
 /// IMAP date format of a `SINCE` search key, e.g. "04-Aug-2026".
 const IMAP_SEARCH_DATE_FORMAT: &str = "%d-%b-%Y";
@@ -52,6 +55,22 @@ impl Source for MailSource {
             }
         })
     }
+
+    fn moveToTrash(&self, items: &[&CrawlItem], generation: Option<u32>) -> TrashFuture<'_> {
+        // Owned copies: the IMAP conversation runs on a blocking thread.
+        let mails: Vec<(u32, String)> = items.iter().filter_map(|item| Some((item.sequence?, item.description.clone()))).collect();
+        let cfg = self.cfg.clone();
+        let name = self.name.clone();
+        Box::pin(async move {
+            if mails.is_empty() {
+                return Ok(0);
+            }
+            match tokio::task::spawn_blocking(move || moveToTrashBlocking(&name, &cfg, generation, &mails)).await {
+                Ok(result) => result,
+                Err(e) => Err(SourceError::Trash(format!("trash task failed: {}", e))),
+            }
+        })
+    }
 }
 
 /// The complete IMAP conversation: connect, login, select the folder, search, fetch, logout.
@@ -64,13 +83,7 @@ impl Source for MailSource {
 /// 3. the mail's `Message-ID`, checked against the store - one small header fetch decides whether the
 ///    body (tens of kilobytes for a DHL mail) is worth downloading at all.
 fn fetchMailsBlocking(sourceName: &str, cfg: &MailSourceConfig, processedItems: &ProcessedItemStore) -> Result<FetchedItems, SourceError> {
-    // `AutoTls` is the builder default: TLS on port 993, STARTTLS on every other port, and an error
-    // if the server offers neither - so an unencrypted login can never happen by accident.
-    let client = imap::ClientBuilder::new(&cfg.server, cfg.port)
-        .connect()
-        .map_err(|e| SourceError::Connect(format!("{}:{}: {}", cfg.server, cfg.port, e)))?;
-
-    let mut session = client.login(&cfg.user, &cfg.pass).map_err(|(e, _client)| SourceError::Auth(format!("user {}: {}", cfg.user, e)))?;
+    let mut session = openSession(cfg)?;
 
     // Select the folder. A typo in the folder name is the most likely config mistake here, so the
     // error lists what the account actually offers.
@@ -171,6 +184,110 @@ fn fetchMailsBlocking(sourceName: &str, cfg: &MailSourceConfig, processedItems: 
     })
 }
 
+/// Connects and logs in.
+fn openSession(cfg: &MailSourceConfig) -> Result<ImapSession, SourceError> {
+    // `AutoTls` is the builder default: TLS on port 993, STARTTLS on every other port, and an error
+    // if the server offers neither - so an unencrypted login can never happen by accident.
+    let client = imap::ClientBuilder::new(&cfg.server, cfg.port)
+        .connect()
+        .map_err(|e| SourceError::Connect(format!("{}:{}: {}", cfg.server, cfg.port, e)))?;
+
+    client.login(&cfg.user, &cfg.pass).map_err(|(e, _client)| SourceError::Auth(format!("user {}: {}", cfg.user, e)))
+}
+
+/// Moves the given mails (UID, description) of the folder to the trash folder, in one session.
+fn moveToTrashBlocking(
+    sourceName: &str,
+    cfg: &MailSourceConfig,
+    generation: Option<u32>,
+    mails: &[(u32, String)],
+) -> Result<usize, SourceError> {
+    let mut session = openSession(cfg)?;
+    let result = moveToTrashInSession(&mut session, sourceName, cfg, generation, mails);
+    let _ = session.logout();
+    result
+}
+
+fn moveToTrashInSession(
+    session: &mut ImapSession,
+    sourceName: &str,
+    cfg: &MailSourceConfig,
+    generation: Option<u32>,
+    mails: &[(u32, String)],
+) -> Result<usize, SourceError> {
+    let trash = match &cfg.trashFolder {
+        Some(folder) => folder.clone(),
+        None => {
+            let names = session.list(None, Some("*")).map_err(|e| SourceError::Trash(format!("listing the mailboxes: {}", e)))?;
+            let mailboxes: Vec<(String, bool)> =
+                names.iter().map(|name| (name.name().to_string(), name.attributes().contains(&NameAttribute::Trash))).collect();
+            findTrashFolder(&mailboxes).ok_or_else(|| {
+                let available = mailboxes.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                SourceError::Trash(format!(
+                    "no trash folder found, set \"trashFolder\" of the source - available mailboxes: {}",
+                    available
+                ))
+            })?
+        }
+    };
+    if trash == cfg.restrictToFolder {
+        return Err(SourceError::Trash(format!(
+            "the trash folder \"{}\" is the folder that is read",
+            trash
+        )));
+    }
+
+    let mailbox = session.select(&cfg.restrictToFolder).map_err(|e| SourceError::Trash(format!("\"{}\": {}", cfg.restrictToFolder, e)))?;
+    // A UID means nothing without the UIDVALIDITY it was fetched under: moving by a stale UID could
+    // throw away a mail that was never looked at.
+    if generation.is_none() || mailbox.uid_validity != generation {
+        return Err(SourceError::Trash(format!(
+            "mailbox generation changed ({:?} -> {:?}), nothing moved",
+            generation, mailbox.uid_validity
+        )));
+    }
+
+    let uids: Vec<u32> = mails.iter().map(|(uid, _)| *uid).collect();
+    let uidSet = uidSetOf(&uids);
+    let capabilities = session.capabilities().map_err(|e| SourceError::Trash(format!("capabilities: {}", e)))?;
+    if capabilities.has_str("MOVE") {
+        session.uid_mv(&uidSet, &trash).map_err(|e| SourceError::Trash(format!("move to \"{}\": {}", trash, e)))?;
+    } else {
+        // Without MOVE (RFC 6851) a move is copy, flag, expunge - and the expunge must be limited to
+        // these mails (UIDPLUS), so mails the user flagged as deleted are left alone.
+        session.uid_copy(&uidSet, &trash).map_err(|e| SourceError::Trash(format!("copy to \"{}\": {}", trash, e)))?;
+        session.uid_store(&uidSet, "+FLAGS.SILENT (\\Deleted)").map_err(|e| SourceError::Trash(format!("flagging as deleted: {}", e)))?;
+        if capabilities.has_str("UIDPLUS") {
+            session.uid_expunge(&uidSet).map_err(|e| SourceError::Trash(format!("expunge: {}", e)))?;
+        } else {
+            warn!(
+                "{}: the server supports neither MOVE nor UIDPLUS - the mails were copied to \"{}\" and flagged as deleted, but stay in the folder until it is expunged",
+                sourceName, trash
+            );
+        }
+    }
+    for (uid, description) in mails {
+        info!("{}: mail uid {} moved to \"{}\": {}", sourceName, uid, trash, description);
+    }
+    Ok(mails.len())
+}
+
+/// The trash folder of the account, from its mailboxes (name, marked as `\Trash`): the one marked
+/// (RFC 6154), else the first one whose last name part is "Trash" or "Papierkorb".
+fn findTrashFolder(mailboxes: &[(String, bool)]) -> Option<String> {
+    if let Some((name, _)) = mailboxes.iter().find(|(_, isTrash)| *isTrash) {
+        return Some(name.clone());
+    }
+    mailboxes
+        .iter()
+        .map(|(name, _)| name)
+        .find(|name| {
+            let lastPart = name.rsplit(['/', '.']).next().unwrap_or(name);
+            lastPart.eq_ignore_ascii_case("trash") || lastPart.eq_ignore_ascii_case("papierkorb")
+        })
+        .cloned()
+}
+
 /// The highest candidate up to which *every* candidate is settled.
 ///
 /// Stopping at the first unsettled one is what keeps a mail that could not be read from being skipped
@@ -223,7 +340,7 @@ fn senderKey(senderMasks: &[String]) -> Option<String> {
 
 /// Fetches only the `Message-ID` of the candidates and keeps the ones the store does not know yet.
 fn selectUnknownUids(
-    session: &mut imap::Session<imap::Connection>,
+    session: &mut ImapSession,
     candidateUids: &[u32],
     processedItems: &ProcessedItemStore,
 ) -> Result<Vec<u32>, SourceError> {
@@ -277,21 +394,32 @@ fn toCrawlItem(cfg: &MailSourceConfig, fetched: &Fetch<'_>) -> Option<CrawlItem>
     // and a delivery id is ASCII anyway - so a lossy conversion loses nothing that matters.
     let rawText = String::from_utf8_lossy(rawBytes).to_string();
 
-    let (description, decodedTexts, plainText, sentAt) = match mailparse::parse_mail(rawBytes) {
+    let (title, sender, decodedTexts, plainText, sentAt) = match mailparse::parse_mail(rawBytes) {
         Ok(parsed) => {
             let subject = parsed.headers.get_first_value("Subject").unwrap_or_else(|| "(no subject)".to_string());
             let from = parsed.headers.get_first_value("From").unwrap_or_else(|| "(no sender)".to_string());
             let mut texts = Vec::new();
             let mut plainText = None;
             collectDecodedTexts(&parsed, &mut texts, &mut plainText);
-            (format!("{} / {}", subject, from), texts, plainText, sentAtOf(&parsed, uid))
+            (subject, from, texts, plainText, sentAtOf(&parsed, uid))
         }
         Err(e) => {
             // The raw source is still searchable, so a mail that cannot be parsed is kept. Its Date
             // header is out of reach as well, so the fetch time has to do.
             warn!("Could not parse mail uid {} in {}: {}", uid, cfg.restrictToFolder, e);
-            (format!("(unparsable mail, uid {})", uid), Vec::new(), None, Local::now())
+            (
+                format!("(unparsable mail, uid {})", uid),
+                String::new(),
+                Vec::new(),
+                None,
+                Local::now(),
+            )
         }
+    };
+    let description = if sender.is_empty() {
+        title.clone()
+    } else {
+        format!("{} / {}", title, sender)
     };
 
     debug!(
@@ -307,6 +435,8 @@ fn toCrawlItem(cfg: &MailSourceConfig, fetched: &Fetch<'_>) -> Option<CrawlItem>
         itemId: messageIdOf(fetched).unwrap_or_else(|| format!("mail:{}:{}", cfg.restrictToFolder, uid)),
         sequence: Some(uid),
         description,
+        title,
+        sender,
         sentAt,
         rawText,
         decodedTexts,
@@ -362,7 +492,7 @@ fn collectDecodedTexts(part: &ParsedMail<'_>, texts: &mut Vec<String>, plainText
 }
 
 /// Names of all mailboxes of the account, for the "folder does not exist" error message.
-fn listMailboxes(session: &mut imap::Session<imap::Connection>) -> String {
+fn listMailboxes(session: &mut ImapSession) -> String {
     match session.list(None, Some("*")) {
         Ok(names) => {
             let list = names.iter().map(|n| n.name().to_string()).collect::<Vec<_>>();
@@ -400,6 +530,34 @@ mod tests {
         assert_eq!(settledWatermark(&[5], &settled(&[])), None);
     }
 
+    fn mailboxes(names: &[(&str, bool)]) -> Vec<(String, bool)> {
+        names.iter().map(|(name, isTrash)| (name.to_string(), *isTrash)).collect()
+    }
+
+    #[test]
+    fn theMailboxMarkedAsTrashWins() {
+        let found = findTrashFolder(&mailboxes(&[
+            ("INBOX", false),
+            ("INBOX.Trash", false),
+            ("Gelöschte Elemente", true),
+        ]));
+        assert_eq!(found.as_deref(), Some("Gelöschte Elemente"));
+    }
+
+    #[test]
+    fn withoutAMarkTheTrashIsFoundByName() {
+        assert_eq!(
+            findTrashFolder(&mailboxes(&[("INBOX", false), ("INBOX.Trash", false)])).as_deref(),
+            Some("INBOX.Trash")
+        );
+        assert_eq!(
+            findTrashFolder(&mailboxes(&[("INBOX", false), ("Papierkorb", false)])).as_deref(),
+            Some("Papierkorb")
+        );
+        // Only the last part of the name counts.
+        assert_eq!(findTrashFolder(&mailboxes(&[("INBOX", false), ("Trash/Archive", false)])), None);
+    }
+
     #[test]
     fn senderKeyIsNestedOrsForSeveralAddresses() {
         assert_eq!(senderKey(&[]), None);
@@ -426,6 +584,7 @@ mod tests {
             senderMasks: vec!["noreply@dhl.de".to_string()],
             lookBackDays: 14,
             crawlers: vec!["dhl-mail".to_string()],
+            trashFolder: None,
         };
         let query = buildSearchQuery(
             &cfg,
