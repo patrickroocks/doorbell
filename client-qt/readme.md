@@ -1,6 +1,6 @@
 # Doorbell client
 
-This is the PC client to get the bell rings and control the buzzer. The client is a Qt6 project in the sub-folder `client`. Have a look at [../readme.md](../readme.md) for an overview of the entire project.
+This is the former PC client to get the bell rings and control the buzzer. It is deprecated and replaced by the Python client in [../client-py](../client-py). The client is a Qt6 project in the sub-folder `client-qt`. Have a look at [../readme.md](../readme.md) for an overview of the entire project.
 
 ## Build
 

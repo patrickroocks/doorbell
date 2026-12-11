@@ -8,7 +8,7 @@ For the MQTT protocol used between the device and its controllers, see [`mqtt-co
 ## System overview
 
 * The Arduino (C++ client on ESP32) connects to the house intercom (door buzzer button and bell signal) and the external bell. It communicates with the doorbell server on the Raspi via MQTT.
-* The Qt desktop client shows the "Ring" popups and communicates with the device via the MQTT broker on the Raspi.
+* The PC client (`client-py`) shows the "Ring" popups and communicates with the device via the MQTT broker on the Raspi.
 * The Rust doorbell server contains an HTTP server for remote administration from the internet and an API for external services.
 * External services like delivery2door communicate with the API of the doorbell server. This service scans incoming mails for delivery notifications and creates appropriate auto-buzz rules.
 

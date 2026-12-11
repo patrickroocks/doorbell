@@ -124,7 +124,10 @@ impl MqttAdapter {
                 }
                 state.eventloop = None; // Drop eventloop first to stop processing.
                 state.mqttClient.failPendingCommand().await;
+                // Transfer rule auto-buzz state to the new MQTT client.
+                let ruleAutoBuzz = state.mqttClient.ruleAutoBuzz();
                 state.mqttClient = MqttClient::new(httpTx.clone(), ruleTx.clone(), appState.clone(), logTx.clone());
+                state.mqttClient.setRuleAutoBuzz(ruleAutoBuzz);
             }
         });
 

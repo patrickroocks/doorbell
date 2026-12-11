@@ -77,6 +77,14 @@ impl MqttClient {
         }
     }
 
+    pub fn ruleAutoBuzz(&self) -> Option<bool> {
+        self.ruleAutoBuzz
+    }
+
+    pub fn setRuleAutoBuzz(&mut self, ruleAutoBuzz: Option<bool>) {
+        self.ruleAutoBuzz = ruleAutoBuzz;
+    }
+
     pub fn setPublishCallback(&mut self, cb: Arc<dyn Fn(String, Vec<u8>) -> tokio::task::JoinHandle<()> + Send + Sync>) {
         self.publishCallback = Some(cb);
     }
@@ -137,6 +145,17 @@ impl MqttClient {
                 }
                 self.handleCommandResponse(ResponseKind::Normal, &message).await;
             }
+            Ok(Topic::Command) => {
+                // Commands from controllers (including our own echo) do not count as device activity.
+                if MsgCmd::from_str(&message) == Ok(MsgCmd::GetRuleAutoBuzz)
+                    && self.connState == ConnectionState::DeviceConnected
+                    && let Some(activeByRule) = self.ruleAutoBuzz
+                {
+                    // Answer to the PC client.
+                    self.queueRuleAutoBuzzState(activeByRule);
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -190,7 +209,7 @@ impl MqttClient {
     }
 
     pub fn getSubscribedTopics(&self) -> Vec<String> {
-        [Topic::DoorRing, Topic::Response].iter().map(|topic| topic.to_string()).collect()
+        [Topic::DoorRing, Topic::Response, Topic::Command].iter().map(|topic| topic.to_string()).collect()
     }
 
     pub async fn tick(&mut self) {

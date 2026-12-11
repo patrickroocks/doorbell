@@ -1,5 +1,15 @@
 # Changelog
 
+### Client version 0.3.0, 2026-12-10
+
+- Port of the Desktop client from Qt/C++ to Python, replaces Qt client 0.2.2
+- Tray icon displays device and rule auto-buzz
+- Fallback MQTT broker supported
+
+### Server version 0.3.3, 2026-12-10
+
+- Answers `getRuleAutoBuzz` of PC clients by re-sending the rule auto-buzz state
+
 ### Delivery2Door version 0.1.2, 2026-12-09
 
 - Batch processing of delivery announcements

@@ -85,6 +85,10 @@ pub enum MsgCmd {
     SetRuleAutoBuzzOn,
     #[strum(serialize = "ruleAutoBuzzOff")]
     SetRuleAutoBuzzOff,
+    // Sent by other controllers (e.g. the PC client) to the server, ignored by the device. The server
+    // answers by re-sending SetRuleAutoBuzzOn/Off on the "cmd" topic.
+    #[strum(serialize = "getRuleAutoBuzz")]
+    GetRuleAutoBuzz,
 }
 
 impl MsgCmd {
@@ -113,4 +117,18 @@ pub enum MsgResponse {
     EndMultiResponse,
     #[strum(serialize = "ackReboot")]
     AckReboot,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn getRuleAutoBuzzIsFireAndForget() {
+        let cmd = MsgCmd::from_str("getRuleAutoBuzz").unwrap();
+        assert_eq!(cmd, MsgCmd::GetRuleAutoBuzz);
+        assert!(!cmd.needsResponse());
+        assert!(!cmd.answeredByMultiResponse());
+    }
 }

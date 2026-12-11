@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "doorbell-client"
+description = "Doorbell PC client: shows door rings and controls the door buzzer"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6-Essentials>=6.8",
+    "paho-mqtt>=2.0",
+]
+dynamic = ["version"]
+
+[project.gui-scripts]
+doorbell-client = "doorbell_client.__main__:main"
+
+[tool.setuptools]
+packages = ["doorbell_client"]
+
+[tool.setuptools.dynamic]
+version = { attr = "doorbell_client.__version__" }
+
+[tool.setuptools.package-data]
+doorbell_client = ["resources/*"]

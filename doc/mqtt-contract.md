@@ -1,15 +1,16 @@
 # Doorbell MQTT Contract
 
 This is the single source of truth for the MQTT protocol used between the doorbell
-device and its controllers. Four independent codebases implement this protocol and must
+device and its controllers. Five independent codebases implement this protocol and must
 stay in sync with this document:
 
-| Role                                        | Project                        | Protocol implementation                                                     |
-| ------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------- |
-| Device (publishes events, answers commands) | `device-arduino/` (ESP32, C++) | [`mqttHandler.cpp`](../device-arduino/mqttHandler.cpp)                      |
-| Doorbell server                             | `server/` (Rust HTTP server)   | [`src/mqtt/mqttProtocol.rs`](../server/src/mqtt/mqttProtocol.rs)            |
-| Qt desktop client                           | `client/` (Qt/C++)             | [`command.cpp`](../client/command.cpp) / [`command.h`](../client/command.h) |
-| Emulated device                             | `emulated-device/` (Rust)      | [`src/mqttProtocol.rs`](../emulated-device/src/mqttProtocol.rs)             |
+| Role                           | Project                        | Protocol implementation                                                           |
+| ------------------------------ | ------------------------------ | --------------------------------------------------------------------------------- |
+| Device                         | `device-arduino/` (ESP32, C++) | [`mqttHandler.cpp`](../device-arduino/mqttHandler.cpp)                            |
+| Doorbell server                | `server/` (Rust HTTP server)   | [`src/mqtt/mqttProtocol.rs`](../server/src/mqtt/mqttProtocol.rs)                  |
+| Python desktop client          | `client-py/` (Python/PySide6)  | [`protocol.py`](../client-py/doorbell_client/protocol.py)                         |
+| Qt desktop client (deprecated) | `client-qt/` (Qt/C++)          | [`command.cpp`](../client-qt/command.cpp) / [`command.h`](../client-qt/command.h) |
+| Emulated device                | `emulated-device/` (Rust)      | [`src/mqttProtocol.rs`](../emulated-device/src/mqttProtocol.rs)                   |
 
 
 ## Overview
@@ -19,7 +20,7 @@ stay in sync with this document:
         │   Controllers    │                                      │   Device    │
         │  ───────────     │  ◄───── doorRing / response ─────    │ (ESP32 +    │
         │  Doorbell server │                                      │  fallback   │
-        │  Qt client       │         (via MQTT broker)            │  broker)    │
+        │  PC client       │         (via MQTT broker)            │  broker)    │
         └──────────────────┘                                      └─────────────┘
 ```
 
@@ -29,11 +30,11 @@ stay in sync with this document:
 
 ## Topics
 
-| Topic      | Direction            | Purpose                                    |
-| ---------- | -------------------- | ------------------------------------------ |
-| `cmd`      | controller → device  | Commands sent to the device.               |
-| `doorRing` | device → controllers | Ring events and auto-buzz state changes.   |
-| `response` | device → controllers | Replies to commands that expect an answer. |
+| Topic      | Direction            | Purpose                                                                                      |
+| ---------- | -------------------- | -------------------------------------------------------------------------------------------- |
+| `cmd`      | controller → device  | Commands sent to the device (also read by the server and PC clients, see `getRuleAutoBuzz`). |
+| `doorRing` | device → controllers | Ring events and auto-buzz state changes.                                                     |
+| `response` | device → controllers | Replies to commands that expect an answer.                                                   |
 
 ## Command payloads (controller → device)
 
@@ -55,10 +56,17 @@ All payloads are exact, case-sensitive ASCII strings.
 | `getStartTime`    | Query device start timestamp.                     | timestamp string on `response`                 |
 | `reboot`          | Reboot the device.                                | `ackReboot` on `response`                      |
 
+## Command payloads (PC client → server)
+
+| Payload           | Meaning                                              | Expected reply                  |
+| ----------------- | ---------------------------------------------------- | ------------------------------- |
+| `getRuleAutoBuzz` | Query the rule auto-buzz state (PC client → server). | `ruleAutoBuzz(On/Off)` on `cmd` |
+
 ### Device vs. rule auto-buzz
 
-* `autoBuzzOn`/`autoBuzzOff` control the device auto-buzz: the device opens the door by itself on every ring, the state survives a reboot (EEPROM) and it can also be toggled with switch 1 on the device.
+* `autoBuzzOn`/`autoBuzzOff` control the device auto-buzz: the device opens the door by itself on every ring, the state survives a reboot (EEPROM) and it can also be toggled on the device.
 * `ruleAutoBuzzOn`/`ruleAutoBuzzOff` only report that a rule on the server is active, so that the device can show it on its rule LED. The device keeps this state in RAM only. When such a rule fires, the server sends a plain `buzz`. 
+* `getRuleAutoBuzz` lets a PC client learn the rule state: the server (subscribed to `cmd`) re-sends `ruleAutoBuzzOn`/`ruleAutoBuzzOff` on `cmd`.
 
 ## `doorRing` payloads (device → controllers)
 
@@ -90,19 +98,26 @@ All payloads are exact, case-sensitive ASCII strings.
 * Plain ASCII strings. Commands are matched by exact string equality; `doorRing` ring events carry a trailing ` <timestamp>`.
 * QoS 0, no retained messages.
 * Multi-response messages (e.g. action log) are terminated by `endMultiResponse`.
+* Responses carry no reference to their command, and all controllers share the `response` topic. A controller therefore only accepts responses that can belong to the command it waits for (e.g. only a timestamp for `getStartTime`) and ignores the answers to other controllers.
 
 ## Connection lifecycle
+
+### Basic lifecycle
 
 1. A controller connects to the broker and subscribes to `doorRing` + `response`.
 2. It sends `ping`. Until a `pong` arrives, the controller is only "MQTT connected", not
    "device connected".
 3. On `pong`, the controller marks the device connected and immediately requests
    `getAutoBuzz` (to sync the toggle).
-4. The Rust server additionally requests `getStartTime` and re-sends the current `ruleAutoBuzzOn`/`ruleAutoBuzzOff` state, which the device does not persist.
-5. While connected, controllers re-`ping` to keep track of the connection status.
-6. Reboot on foreign broker (Rust server only): if the server finds the device connected through a broker whose host is not `localhost`, it issues `reboot` to push the device back onto the expected broker.
+4. While connected, controllers re-`ping` to keep track of the connection status.
+5. Reboot on foreign broker (Rust server only): if the server finds the device connected through a broker whose host is not `localhost`, it issues `reboot` to push the device back onto the expected broker.
 
-## Example communication
+### Additional start-up info
+
+* The Rust server additionally requests `getStartTime` and re-sends the current `ruleAutoBuzzOn`/`ruleAutoBuzzOff` state on start-up.
+* The Python client additionally sends `getRuleAutoBuzz` on start-up to let the server resend the current rule auto-buzz state.
+
+## Example communications
 
 Notation: `topic <= payload` is published by a controller; `topic => payload` is published
 by the device.
@@ -148,6 +163,12 @@ doorRing => ring 2026-06-04 18:02:44   # device auto-buzz is off, so the device 
 cmd      <= buzz                       # the server buzzes because of its rule
 response => buzzAck
 cmd      <= ruleAutoBuzzOff            # rule window ended (or the rule was deleted)
+```
+
+### PC client asks for the rule auto-buzz state
+```
+cmd      <= getRuleAutoBuzz            # PC client; the device ignores it
+cmd      <= ruleAutoBuzzOn             # server re-sends the current state; the client reads it
 ```
 
 ### Manual buzz from a controller

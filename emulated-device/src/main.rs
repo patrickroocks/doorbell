@@ -57,6 +57,11 @@ async fn main() {
     }
     spawnKeyReader(keyTx);
 
+    // Publishing waits for the event loop to take the request. The event loop is polled by the main loop
+    // below, so publishing from the main loop blocks forever once more messages are pending than the
+    // request channel holds (e.g. a long action log). A separate task publishes in order instead.
+    let publishTx = spawnPublisher(client.clone());
+
     let mut device = Device::new();
     let brokerInfo = format!("{}:{}", cfg.mqttHost, cfg.mqttPort);
     consoleInterface::render(&device, &brokerInfo);
@@ -69,7 +74,7 @@ async fn main() {
                     Ok(Event::Incoming(Packet::Publish(publish))) => {
                         let payload = String::from_utf8_lossy(&publish.payload).to_string();
                         let outgoing = device.onCommand(&payload);
-                        publishAll(&client, outgoing).await;
+                        publishAll(&publishTx, outgoing);
                         consoleInterface::render(&device, &brokerInfo);
                     }
                     Ok(_) => {}
@@ -85,7 +90,7 @@ async fn main() {
                     Some('q') => break,
                     Some(c) => {
                         let outgoing = device.onKey(c);
-                        publishAll(&client, outgoing).await;
+                        publishAll(&publishTx, outgoing);
                         consoleInterface::render(&device, &brokerInfo);
                     }
                     None => break,
@@ -134,12 +139,24 @@ async fn connectOrExit(eventloop: &mut EventLoop, cfg: &ConfigStore) {
     }
 }
 
-async fn publishAll(client: &AsyncClient, outgoing: Vec<Outgoing>) {
+// Hands the messages to the publisher task (never blocks the main loop).
+fn publishAll(publishTx: &mpsc::UnboundedSender<Outgoing>, outgoing: Vec<Outgoing>) {
     for msg in outgoing {
-        let _ = client
-            .publish(msg.topic, QoS::AtMostOnce, false, msg.payload.into_bytes())
-            .await;
+        let _ = publishTx.send(msg);
     }
+}
+
+// Publishes the queued messages in order, while the main loop keeps polling the event loop.
+fn spawnPublisher(client: AsyncClient) -> mpsc::UnboundedSender<Outgoing> {
+    let (publishTx, mut publishRx) = mpsc::unbounded_channel::<Outgoing>();
+    tokio::spawn(async move {
+        while let Some(msg) = publishRx.recv().await {
+            let _ = client
+                .publish(msg.topic, QoS::AtMostOnce, false, msg.payload.into_bytes())
+                .await;
+        }
+    });
+    publishTx
 }
 
 // Reads key events in a blocking loop and maps them to the single chars the loop understands.

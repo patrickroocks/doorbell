@@ -2,18 +2,26 @@
 arduinoSecrets.cpp
 secrets.inc.php
 
-# Client artefacts
-/client/build/*
-/client/CMakeLists.txt.user
-/client-release
+# Qt Client artefacts
+/client-qt/build/*
+/client-qt/CMakeLists.txt.user
+
+# Python client artefacts
 /client-win-build
+/client-py/.venv/
+/client-py/*.egg-info/
+/client-py/*.log*
+__pycache__/
+
+# Released client
+/client-release
 
 # VS code or AI settings in all projects
 .vscode/
 .github/
 .claude/
 
-# private documentation
+# Private project documentation
 /project-doc/
 
 # Server artifacts / runtime state
