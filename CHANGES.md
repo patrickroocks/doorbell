@@ -1,5 +1,9 @@
 # Changelog
 
+### Delivery2Door version 0.1.3, 2026-12-16
+
+* Summarize delivery announcements / products in tracking mails and delete the mails
+
 ### Client version 0.3.0, 2026-12-10
 
 - Port of the Desktop client from Qt/C++ to Python, replaces Qt client 0.2.2

@@ -1,7 +1,7 @@
 use crate::common::AppInfo;
 use crate::configStore::{MailSecurity, MailSinkConfig};
 use crate::notifications::notifier::DeliveryEvent;
-use crate::notifications::sink::{Notification, NotificationSink, SendFuture, SinkError};
+use crate::notifications::sink::{MessageThread, Notification, NotificationSink, SendFuture, SinkError};
 use crate::notifications::template::render;
 
 use chrono::{Datelike, Local};
@@ -45,19 +45,26 @@ impl MailSink {
             transport: builder.build(),
         })
     }
+}
 
-    /// Builds the mail from the templates and the notifications of this poll cycle.
-    fn buildMessage(&self, notifications: &[Notification], footer: &str) -> Result<Message, SinkError> {
-        let (subject, body) = composeMail(&self.cfg, notifications, footer)?;
-        Message::builder()
-            .from(self.cfg.from.parse().map_err(|e| SinkError::Message(format!("from \"{}\": {}", self.cfg.from, e)))?)
-            .to(self.cfg.to.parse().map_err(|e| SinkError::Message(format!("to \"{}\": {}", self.cfg.to, e)))?)
-            .subject(subject)
-            // The bodies are plain text with real line breaks; saying so keeps the mail readable.
-            .header(ContentType::TEXT_PLAIN)
-            .body(body)
-            .map_err(|e| SinkError::Message(e.to_string()))
+/// Builds the mail from the templates and the notifications of this poll cycle.
+///
+/// A mail about a delivery that has had one before replies to the first: `In-Reply-To` and
+/// `References` are what Thunderbird and most other clients thread by, whatever the subject says.
+fn buildMessage(cfg: &MailSinkConfig, notifications: &[Notification], footer: &str, thread: &MessageThread) -> Result<Message, SinkError> {
+    let (subject, body) = composeMail(cfg, notifications, footer)?;
+    let mut builder = Message::builder().message_id(Some(thread.messageId.clone()));
+    if let Some(first) = &thread.replyTo {
+        builder = builder.in_reply_to(first.clone()).references(first.clone());
     }
+    builder
+        .from(cfg.from.parse().map_err(|e| SinkError::Message(format!("from \"{}\": {}", cfg.from, e)))?)
+        .to(cfg.to.parse().map_err(|e| SinkError::Message(format!("to \"{}\": {}", cfg.to, e)))?)
+        .subject(subject)
+        // The bodies are plain text with real line breaks; saying so keeps the mail readable.
+        .header(ContentType::TEXT_PLAIN)
+        .body(body)
+        .map_err(|e| SinkError::Message(e.to_string()))
 }
 
 /// Subject and body of the one mail of a poll cycle.
@@ -104,8 +111,8 @@ impl NotificationSink for MailSink {
         &self.cfg.name
     }
 
-    fn send(&self, notifications: &[Notification], footer: &str) -> SendFuture<'_> {
-        let message = self.buildMessage(notifications, footer);
+    fn send(&self, notifications: &[Notification], footer: &str, thread: &MessageThread) -> SendFuture<'_> {
+        let message = buildMessage(&self.cfg, notifications, footer, thread);
         Box::pin(async move {
             let message = message?;
             self.transport.send(message).await.map_err(|e| SinkError::Send(e.to_string()))?;
@@ -189,6 +196,31 @@ mod tests {
         // The footer after an empty line of its own, then the signature.
         assert_eq!(parts[3], footer);
         assert_eq!(parts[4], signature());
+    }
+
+    fn headersOf(thread: &MessageThread) -> String {
+        let message = buildMessage(&testConfig(), &[notification(DeliveryEvent::RuleCreated, "302-1 (1)")], "", thread).unwrap();
+        let formatted = String::from_utf8(message.formatted()).unwrap();
+        formatted.split("\r\n\r\n").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn aLaterMailRepliesToTheFirstOneAboutTheDelivery() {
+        let first = headersOf(&MessageThread {
+            messageId: "<first@delivery2door.local>".to_string(),
+            replyTo: None,
+        });
+        assert!(first.contains("Message-ID: <first@delivery2door.local>\r\n"), "{}", first);
+        assert!(!first.contains("In-Reply-To"), "{}", first);
+        assert!(!first.contains("References"), "{}", first);
+
+        let later = headersOf(&MessageThread {
+            messageId: "<later@delivery2door.local>".to_string(),
+            replyTo: Some("<first@delivery2door.local>".to_string()),
+        });
+        assert!(later.contains("Message-ID: <later@delivery2door.local>\r\n"), "{}", later);
+        assert!(later.contains("In-Reply-To: <first@delivery2door.local>\r\n"), "{}", later);
+        assert!(later.contains("References: <first@delivery2door.local>\r\n"), "{}", later);
     }
 
     #[test]

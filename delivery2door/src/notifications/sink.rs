@@ -34,15 +34,25 @@ pub struct Notification {
     pub values: NotificationValues,
 }
 
+/// Where a message stands among the messages about the same delivery, so a mail client can show them
+/// as one thread.
+pub struct MessageThread {
+    /// The message id of this message, with its angle brackets.
+    pub messageId: String,
+    /// The first message about the delivery, which this one replies to. `None` for the first one.
+    pub replyTo: Option<String>,
+}
+
 /// Somewhere a notification can be delivered to - a mail account today, more later.
 pub trait NotificationSink: Send + Sync {
     /// Identifies the sink in the log.
     fn name(&self) -> &str;
 
     /// Delivers the notifications of one poll cycle as a single message, in the order given, followed
-    /// by `footer` - plain text about the state of the door, not from a template. Never called with
-    /// an empty slice. Failing must not stop anything else: the caller only logs it.
+    /// by `footer` - plain text about the state of the door, not from a template - and as part of
+    /// `thread`. Never called with an empty slice. Failing must not stop anything else: the caller
+    /// only logs it.
     ///
     /// The event picks the text: a sink may word an expected delivery differently from a done one.
-    fn send(&self, notifications: &[Notification], footer: &str) -> SendFuture<'_>;
+    fn send(&self, notifications: &[Notification], footer: &str, thread: &MessageThread) -> SendFuture<'_>;
 }

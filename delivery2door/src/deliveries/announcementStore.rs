@@ -1,5 +1,6 @@
 use crate::common::APP_PATHS;
 use crate::crawlers::deliveryWindow::DeliveryWindow;
+use crate::notifications::notifier::ThreadStore;
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::Connection;
@@ -26,6 +27,9 @@ const PRODUCTS_TABLE: &str = "packageProducts";
 const TITLE_COL: &str = "title";
 const QUANTITY_COL: &str = "quantity";
 const DELIVERED_COL: &str = "delivered";
+
+const THREADS_TABLE: &str = "notificationThreads";
+const MESSAGE_ID_COL: &str = "messageId";
 
 const STATE_ACTIVE: &str = "active";
 const STATE_EXPIRED: &str = "expired";
@@ -163,6 +167,10 @@ impl AnnouncementStore {
                  {QUANTITY_COL}    INTEGER NOT NULL,
                  {DELIVERED_COL}   INTEGER NOT NULL,
                  PRIMARY KEY ({DELIVERY_ID_COL}, {PACKAGE_NO_COL}, {TITLE_COL})
+             );
+             CREATE TABLE IF NOT EXISTS {THREADS_TABLE} (
+                 {DELIVERY_ID_COL} TEXT PRIMARY KEY,
+                 {MESSAGE_ID_COL}  TEXT NOT NULL
              );",
             Self::createTableSql(TABLE_NAME)
         );
@@ -386,6 +394,9 @@ impl AnnouncementStore {
     pub fn deleteEndedBefore(&self, cutoff: DateTime<Local>) -> usize {
         let deleteProducts = format!("DELETE FROM {PRODUCTS_TABLE} WHERE {DELIVERY_ID_COL} = ?1");
         let deletePackages = format!("DELETE FROM {TABLE_NAME} WHERE {DELIVERY_ID_COL} = ?1");
+        // With the delivery, and those of deliveries a re-scan forgot and no mail brought back.
+        let deleteThreads =
+            format!("DELETE FROM {THREADS_TABLE} WHERE {DELIVERY_ID_COL} NOT IN (SELECT {DELIVERY_ID_COL} FROM {TABLE_NAME})");
         let mut inner = self.inner.lock().unwrap();
 
         let mut latestEnd: HashMap<&str, DateTime<Local>> = HashMap::new();
@@ -405,6 +416,7 @@ impl AnnouncementStore {
                 tx.execute(&deleteProducts, rusqlite::params![deliveryId])?;
                 count += tx.execute(&deletePackages, rusqlite::params![deliveryId])?;
             }
+            tx.execute(&deleteThreads, [])?;
             tx.commit()?;
             Ok(count)
         })();
@@ -444,7 +456,37 @@ impl AnnouncementStore {
             Err(e) => error!("Failed to forget the packages of source {}: {}", sourceName, e),
         }
     }
+}
 
+impl ThreadStore for AnnouncementStore {
+    /// The message id of the first notification about a delivery, which the later ones reply to so a
+    /// mail client shows them as one thread. Not cached: read once per notification mail.
+    fn threadOf(&self, deliveryId: &str) -> Option<String> {
+        let sql = format!("SELECT {MESSAGE_ID_COL} FROM {THREADS_TABLE} WHERE {DELIVERY_ID_COL} = ?1");
+        let inner = self.inner.lock().unwrap();
+        match inner.connection.query_row(&sql, rusqlite::params![deliveryId], |row| row.get(0)) {
+            Ok(messageId) => Some(messageId),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                error!("Failed to read the notification thread of {}: {}", deliveryId, e);
+                None
+            }
+        }
+    }
+
+    /// Makes `messageId` the start of the delivery's thread - unless it has one already, which stays.
+    /// Kept when a re-scan forgets the delivery, so the notifications of the mails read again
+    /// continue the thread; dropped with the delivery by `deleteEndedBefore`.
+    fn startThread(&self, deliveryId: &str, messageId: &str) {
+        let sql = format!("INSERT OR IGNORE INTO {THREADS_TABLE} ({DELIVERY_ID_COL}, {MESSAGE_ID_COL}) VALUES (?1, ?2)");
+        let inner = self.inner.lock().unwrap();
+        if let Err(e) = inner.connection.execute(&sql, rusqlite::params![deliveryId, messageId]) {
+            error!("Failed to store the notification thread of {}: {}", deliveryId, e);
+        }
+    }
+}
+
+impl AnnouncementStore {
     // --------------------------- Loading ---------------------------
 
     fn loadFromDb(connection: &Connection) -> HashMap<PackageKey, DeliveryAnnouncement> {
@@ -598,6 +640,23 @@ mod tests {
         assert_eq!(store.packagesOf("recent").len(), 1);
         // Nothing left to delete.
         assert_eq!(store.deleteEndedBefore(localTime(10, 0)), 0);
+    }
+
+    #[test]
+    fn aThreadStartsOnceAndGoesWithItsDelivery() {
+        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+        store.save(&[packageEnding("old", 1, 1), packageEnding("recent", 1, 20)]);
+        assert_eq!(store.threadOf("old"), None);
+
+        store.startThread("old", "<first@d2d>");
+        store.startThread("recent", "<first@d2d>");
+        // A later message does not take over a thread that has started.
+        store.startThread("old", "<second@d2d>");
+        assert_eq!(store.threadOf("old").as_deref(), Some("<first@d2d>"));
+
+        store.deleteEndedBefore(localTime(10, 0));
+        assert_eq!(store.threadOf("old"), None);
+        assert_eq!(store.threadOf("recent").as_deref(), Some("<first@d2d>"));
     }
 
     #[test]

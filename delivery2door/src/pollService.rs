@@ -192,8 +192,9 @@ impl PollService {
                 // Every crawler of the source sees every item: one folder can hold the announcements
                 // of several carriers, and only the crawler whose identifier matches reports anything.
                 let mut deliveryIds: Vec<String> = Vec::new();
-                // Whether the item goes to the trash: only if everything in it is a delivery report
-                // of a crawler that asks for it. `None` while no crawler has reported anything.
+                // Whether the item goes to the trash: only if every crawler that reported something
+                // asks for it, and the doorbell took everything it caused. `None` while no crawler
+                // has reported anything.
                 let mut trashItem: Option<bool> = None;
                 for crawlerName in source.crawlerNames() {
                     // Existence of the crawlers is validated when the config is read.
@@ -206,8 +207,7 @@ impl PollService {
                     if announcements.is_empty() {
                         continue;
                     }
-                    let onlyDelivered = crawler.deletesDeliveredItems() && announcements.iter().all(|a| a.delivered);
-                    trashItem = Some(trashItem.unwrap_or(true) && onlyDelivered);
+                    let crawlerTrashes = crawler.trashesAfterProcessing(item, &announcements);
                     for announcement in &announcements {
                         let window = match (&announcement.window, announcement.delivered) {
                             (_, true) => "delivered".to_string(),
@@ -241,7 +241,11 @@ impl PollService {
                         itemSender: &item.sender,
                         sentAt: item.sentAt,
                     };
-                    self.reconciler.handleAnnouncements(&origin, &announcements, Local::now()).await;
+                    let settled = self.reconciler.handleAnnouncements(&origin, &announcements, Local::now()).await;
+                    if crawlerTrashes && !settled {
+                        info!("  kept, the doorbell service did not take every change: {}", item.description);
+                    }
+                    trashItem = Some(trashItem.unwrap_or(true) && crawlerTrashes && settled);
                     // An order split into packages reports its number once per package.
                     for announcement in announcements {
                         if !deliveryIds.contains(&announcement.deliveryId) {
@@ -300,8 +304,8 @@ impl PollService {
         }
     }
 
-    /// Moves the delivery reports of a source to its trash. A failure is logged and nothing else: the
-    /// mails were processed, they only stay where they are.
+    /// Moves the processed mails of a source to its trash, as far as their crawlers ask for it. A
+    /// failure is logged and nothing else: the mails were processed, they only stay where they are.
     async fn moveToTrash(&self, source: &dyn Source, items: &[&CrawlItem], generation: Option<u32>) {
         if items.is_empty() {
             return;

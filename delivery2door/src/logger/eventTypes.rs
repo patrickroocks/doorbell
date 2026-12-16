@@ -89,7 +89,7 @@ pub enum LogEventType {
     DeliveryNotUsable,
     #[strum(serialize = "packageDelivered", message = "Package delivered")]
     PackageDelivered,
-    #[strum(serialize = "itemTrashed", message = "Delivered mail moved to trash")]
+    #[strum(serialize = "itemTrashed", message = "Processed mail moved to trash")]
     ItemTrashed,
     // ------- Doorbell events -------
     #[strum(serialize = "ruleCreated", message = "Door rule created")]

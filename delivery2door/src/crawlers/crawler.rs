@@ -39,7 +39,8 @@ pub trait Crawler: Send + Sync {
     /// mention several delivery ids, which then share that window.
     fn findAnnouncements(&self, item: &CrawlItem) -> Vec<DeliveryAnnouncement>;
 
-    /// Whether an item that only reports delivered packages is moved to the trash after processing,
-    /// see `deleteOrderDeliveredMails`.
-    fn deletesDeliveredItems(&self) -> bool;
+    /// Whether the item goes to the trash once it is processed, judged by what this crawler found in
+    /// it - see `deleteOrderDeliveredMails`, `deleteProcessedMails` and `keepMailSubject`. Only asked
+    /// for an item with announcements.
+    fn trashesAfterProcessing(&self, item: &CrawlItem, announcements: &[DeliveryAnnouncement]) -> bool;
 }

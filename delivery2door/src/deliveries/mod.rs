@@ -6,3 +6,4 @@ pub mod packagePlanner;
 pub mod processedItemStore;
 pub mod reconciler;
 pub mod ruleMapper;
+pub mod statusTable;

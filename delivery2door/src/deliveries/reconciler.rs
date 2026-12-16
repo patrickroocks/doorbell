@@ -5,12 +5,14 @@ use crate::deliveries::announcementStore::{AnnouncementState, AnnouncementStore,
 use crate::deliveries::nextWindow::describeNextWindow;
 use crate::deliveries::packagePlanner::{BlockOrigin, PackagePlan, RuleAction, packageLabel, planAnnouncement, planDelivery};
 use crate::deliveries::ruleMapper::ruleSpecForWindow;
+use crate::deliveries::statusTable::{DeliveryStatus, renderStatusTables};
 use crate::doorbell::ruleApiClient::{ApiError, RuleApiClient};
 use crate::logger::eventTypes::{LogEvent, LogEventType};
 use crate::notifications::notifier::{DeliveryEvent, DeliveryNotification, FoundIn, PackageProgress, SharedNotifier};
 
 use chrono::{DateTime, Local};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
@@ -71,6 +73,9 @@ pub struct Reconciler {
     ruleCreation: RuleCreationConfig,
     notifier: SharedNotifier,
     logTx: mpsc::Sender<LogEvent>,
+    /// How many calls to the doorbell service failed so far. Only compared before and after an item,
+    /// see `handleAnnouncements`.
+    apiFailures: AtomicUsize,
 }
 
 impl Reconciler {
@@ -87,6 +92,7 @@ impl Reconciler {
             ruleCreation,
             notifier,
             logTx,
+            apiFailures: AtomicUsize::new(0),
         }
     }
 
@@ -94,7 +100,17 @@ impl Reconciler {
     ///
     /// Items reach this in arrival order, so for two mails about the same parcel the later one wins -
     /// which is what a postponed delivery needs, even though its window may be wider.
-    pub async fn handleAnnouncements(&self, origin: &AnnouncementOrigin<'_>, announcements: &[FoundAnnouncement], now: DateTime<Local>) {
+    ///
+    /// Returns whether the doorbell service took every change the item caused. If not, the item must
+    /// stay where it is: reading it again (after an update, or a re-scan) is what retries.
+    pub async fn handleAnnouncements(
+        &self,
+        origin: &AnnouncementOrigin<'_>,
+        announcements: &[FoundAnnouncement],
+        now: DateTime<Local>,
+    ) -> bool {
+        // Only the poll service calls this, one item after the other, so nothing else counts meanwhile.
+        let failuresBefore = self.apiFailures.load(Ordering::Relaxed);
         for announcement in announcements {
             if announcement.products.is_empty() {
                 self.handleOne(origin, announcement, now).await;
@@ -102,13 +118,15 @@ impl Reconciler {
                 self.handlePackage(origin, announcement, now).await;
             }
         }
+        self.apiFailures.load(Ordering::Relaxed) == failuresBefore
     }
 
     /// Sends the notifications collected since the last call - one message per sink. Called by the
     /// poll service at the end of every cycle.
     ///
-    /// Every message ends with when the door opens next: the windows of all rules the doorbell has
-    /// now, after everything this cycle changed.
+    /// Every message ends with the status of every article of the deliveries it talks about, and with
+    /// when the door opens next: the windows of all rules the doorbell has now, after everything this
+    /// cycle changed.
     pub async fn sendNotifications(&self, now: DateTime<Local>) {
         let windows: Vec<DeliveryWindow> = self
             .store
@@ -117,8 +135,28 @@ impl Reconciler {
             .filter(|entry| entry.state == AnnouncementState::Active && entry.ruleId.is_some())
             .map(|entry| entry.window)
             .collect();
-        let footer = format!("Next active delivery window: {}", describeNextWindow(&windows, now));
-        self.notifier.flush(&footer).await;
+        let nextWindow = format!("Next active delivery window: {}", describeNextWindow(&windows, now));
+        self.notifier
+            .flush(&self.store, |deliveries| {
+                let packages: Vec<Vec<DeliveryAnnouncement>> =
+                    deliveries.iter().map(|delivery| self.store.packagesOf(&delivery.deliveryId)).collect();
+                let statuses: Vec<DeliveryStatus<'_>> = deliveries
+                    .iter()
+                    .zip(&packages)
+                    .map(|(delivery, packages)| DeliveryStatus {
+                        carrier: &delivery.carrier,
+                        deliveryId: &delivery.deliveryId,
+                        packages,
+                    })
+                    .collect();
+                let tables = renderStatusTables(&statuses, now);
+                if tables.is_empty() {
+                    nextWindow
+                } else {
+                    format!("{}\n\n{}", tables, nextWindow)
+                }
+            })
+            .await;
     }
 
     /// The rule name prefix: from the crawler, so an Amazon parcel is not named after DHL.
@@ -247,6 +285,7 @@ impl Reconciler {
                 self.notifier.notify(&DeliveryNotification {
                     event: DeliveryEvent::RuleCreated,
                     carrier,
+                    trackingNumber: deliveryId,
                     deliveryId,
                     foundIn: origin.foundIn(),
                     ruleId,
@@ -262,11 +301,7 @@ impl Reconciler {
                 // happens with the next *new* mail about this delivery - or after an update, which
                 // reads the mails of the day again. A longer outage needs a re-scan.
                 error!("Delivery {}: could not create the doorbell rule: {}", deliveryId, e);
-                self.logEvent(
-                    LogEventType::RuleApiFailed,
-                    format!("Creating a rule for delivery {} failed: {}", deliveryId, e),
-                )
-                .await;
+                self.apiFailed(format!("Creating a rule for delivery {} failed: {}", deliveryId, e)).await;
             }
         }
     }
@@ -304,6 +339,7 @@ impl Reconciler {
                 self.notifier.notify(&DeliveryNotification {
                     event: DeliveryEvent::RuleMoved,
                     carrier,
+                    trackingNumber: &entry.deliveryId,
                     deliveryId: &entry.deliveryId,
                     foundIn: origin.foundIn(),
                     ruleId,
@@ -334,11 +370,7 @@ impl Reconciler {
                     "Delivery {}: could not update the doorbell rule {}: {}",
                     entry.deliveryId, ruleId, e
                 );
-                self.logEvent(
-                    LogEventType::RuleApiFailed,
-                    format!("Updating rule {} for delivery {} failed: {}", ruleId, entry.deliveryId, e),
-                )
-                .await;
+                self.apiFailed(format!("Updating rule {} for delivery {} failed: {}", ruleId, entry.deliveryId, e)).await;
             }
         }
     }
@@ -472,11 +504,7 @@ impl Reconciler {
                         Err(e) => {
                             // The rule stays until the end of its window, when the doorbell deletes it.
                             error!("Package {}: could not delete the doorbell rule {}: {}", label, ruleId, e);
-                            self.logEvent(
-                                LogEventType::RuleApiFailed,
-                                format!("Deleting rule {} for package {} failed: {}", ruleId, label, e),
-                            )
-                            .await;
+                            self.apiFailed(format!("Deleting rule {} for package {} failed: {}", ruleId, label, e)).await;
                         }
                     }
                 }
@@ -522,7 +550,8 @@ impl Reconciler {
             self.notifier.notify(&DeliveryNotification {
                 event: DeliveryEvent::RuleDeleted,
                 carrier: namePrefix,
-                deliveryId: &label,
+                trackingNumber: &label,
+                deliveryId,
                 foundIn: origin.foundIn(),
                 ruleId,
                 ruleName: &ruleName,
@@ -570,7 +599,8 @@ impl Reconciler {
                 self.notifier.notify(&DeliveryNotification {
                     event: DeliveryEvent::RuleCreated,
                     carrier: namePrefix,
-                    deliveryId: &label,
+                    trackingNumber: &label,
+                    deliveryId: &package.deliveryId,
                     foundIn: origin.foundIn(),
                     ruleId,
                     ruleName: &spec.name,
@@ -584,11 +614,7 @@ impl Reconciler {
                 // Stored without a rule id; the next mail about the package tries again.
                 package.ruleId = None;
                 error!("Package {}: could not create the doorbell rule: {}", label, e);
-                self.logEvent(
-                    LogEventType::RuleApiFailed,
-                    format!("Creating a rule for package {} failed: {}", label, e),
-                )
-                .await;
+                self.apiFailed(format!("Creating a rule for package {} failed: {}", label, e)).await;
             }
         }
     }
@@ -633,7 +659,8 @@ impl Reconciler {
                 self.notifier.notify(&DeliveryNotification {
                     event: DeliveryEvent::RuleMoved,
                     carrier: namePrefix,
-                    deliveryId: &label,
+                    trackingNumber: &label,
+                    deliveryId: &package.deliveryId,
                     foundIn: origin.foundIn(),
                     ruleId,
                     ruleName: &spec.name,
@@ -661,11 +688,7 @@ impl Reconciler {
                 // The package keeps its old window, so the next mail sees the difference again.
                 package.window = previousWindow.clone();
                 error!("Package {}: could not update the doorbell rule {}: {}", label, ruleId, e);
-                self.logEvent(
-                    LogEventType::RuleApiFailed,
-                    format!("Updating rule {} for package {} failed: {}", ruleId, label, e),
-                )
-                .await;
+                self.apiFailed(format!("Updating rule {} for package {} failed: {}", ruleId, label, e)).await;
             }
         }
     }
@@ -699,11 +722,7 @@ impl Reconciler {
             }
             Err(e) => {
                 error!("Package {}: could not rename the doorbell rule {}: {}", label, ruleId, e);
-                self.logEvent(
-                    LogEventType::RuleApiFailed,
-                    format!("Renaming rule {} for package {} failed: {}", ruleId, label, e),
-                )
-                .await;
+                self.apiFailed(format!("Renaming rule {} for package {} failed: {}", ruleId, label, e)).await;
             }
         }
     }
@@ -715,6 +734,12 @@ impl Reconciler {
 
     async fn logEvent(&self, eventType: LogEventType, details: String) {
         self.logTx.send(LogEvent::new(eventType, details)).await.unwrap_or_default();
+    }
+
+    /// A call to the doorbell service failed: logged, and counted for `handleAnnouncements`.
+    async fn apiFailed(&self, details: String) {
+        self.apiFailures.fetch_add(1, Ordering::Relaxed);
+        self.logEvent(LogEventType::RuleApiFailed, details).await;
     }
 }
 
@@ -823,6 +848,7 @@ mod tests {
             productLine: Some(r"(?m)^\* (.+)$".to_string()),
             quantityLine: Some(r"Menge: (\d+)".to_string()),
             deleteOrderDeliveredMails: true,
+            ..CrawlerConfig::default()
         };
         let rules = WindowRules {
             tolerance: Duration::minutes(120),
@@ -832,8 +858,9 @@ mod tests {
         RegexCrawler::new("amazon-mail", &cfg, rules).unwrap()
     }
 
-    /// Crawls one mail and hands its blocks to the reconciler, as the poll service does.
-    async fn processMail(reconciler: &Reconciler, crawler: &RegexCrawler, plainText: &str, sentAt: DateTime<Local>) {
+    /// Crawls one mail and hands its blocks to the reconciler, as the poll service does. Returns
+    /// whether the doorbell took every change.
+    async fn processMail(reconciler: &Reconciler, crawler: &RegexCrawler, plainText: &str, sentAt: DateTime<Local>) -> bool {
         let item = CrawlItem {
             itemId: "<test@amazon.de>".to_string(),
             sequence: None,
@@ -854,17 +881,14 @@ mod tests {
             itemSender: &item.sender,
             sentAt,
         };
-        reconciler.handleAnnouncements(&origin, &crawler.findAnnouncements(&item), sentAt).await;
+        reconciler.handleAnnouncements(&origin, &crawler.findAnnouncements(&item), sentAt).await
     }
 
-    #[tokio::test]
-    async fn amazonOrderGetsOneRulePerPackageUntilDelivered() {
-        let (url, doorbell) = startFakeDoorbell().await;
-        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+    fn reconcilerFor(baseUrl: String, store: AnnouncementStore) -> Reconciler {
         let (logTx, mut logRx) = mpsc::channel::<LogEvent>(16);
         tokio::spawn(async move { while logRx.recv().await.is_some() {} });
         let client = Arc::new(RuleApiClient::new(&DoorbellConfig {
-            baseUrl: url,
+            baseUrl,
             apiToken: "test".to_string(),
         }));
         let ruleCreation = RuleCreationConfig {
@@ -874,7 +898,34 @@ mod tests {
             deleteAtEnd: true,
         };
         let notifier = Arc::new(Notifier::withoutSinks(logTx.clone()));
-        let reconciler = Reconciler::new(store.clone(), client, ruleCreation, notifier, logTx);
+        Reconciler::new(store, client, ruleCreation, notifier, logTx)
+    }
+
+    #[tokio::test]
+    async fn aMailIsOnlySettledIfTheDoorbellTookEverything() {
+        let order = include_str!("../crawlers/testdata/amazon-order-confirmation-2026-11-23.txt");
+        let crawler = amazonCrawler();
+
+        // Nothing listens on port 1: every rule fails, the packages are stored without one.
+        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+        let unreachable = reconcilerFor("http://127.0.0.1:1".to_string(), store.clone());
+        assert!(!processMail(&unreachable, &crawler, order, localTime(11, 23, 8, 55)).await);
+        assert_eq!(store.get(ORDER, 1).unwrap().ruleId, None);
+
+        // The same mail read again with the doorbell back: the rules are created, the mail is settled.
+        let (url, doorbell) = startFakeDoorbell().await;
+        let reachable = reconcilerFor(url, store.clone());
+        assert!(processMail(&reachable, &crawler, order, localTime(11, 23, 8, 55)).await);
+        assert_eq!(rulesOf(&doorbell).len(), 4);
+        // Nothing to do at all is settled as well.
+        assert!(processMail(&reachable, &crawler, order, localTime(11, 23, 8, 55)).await);
+    }
+
+    #[tokio::test]
+    async fn amazonOrderGetsOneRulePerPackageUntilDelivered() {
+        let (url, doorbell) = startFakeDoorbell().await;
+        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+        let reconciler = reconcilerFor(url, store.clone());
         let crawler = amazonCrawler();
 
         // Order confirmation, Monday 23 Nov: three packages of this order, one of another.

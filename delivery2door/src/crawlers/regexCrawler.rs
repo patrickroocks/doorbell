@@ -24,6 +24,8 @@ pub struct RegexCrawler {
     windowRules: WindowRules,
     blocks: Option<BlockPatterns>,
     deleteOrderDeliveredMails: bool,
+    deleteProcessedMails: bool,
+    keepMailSubject: Option<Regex>,
 }
 
 /// Why a crawler could not be built from its config entry.
@@ -39,6 +41,7 @@ pub enum CrawlerError {
     ProductLine(regex::Error),
     QuantityLine(regex::Error),
     DeliveredMarker(regex::Error),
+    KeepMailSubject(regex::Error),
 }
 
 impl std::fmt::Display for CrawlerError {
@@ -51,6 +54,7 @@ impl std::fmt::Display for CrawlerError {
             CrawlerError::ProductLine(e) => write!(f, "productLine: {}", e),
             CrawlerError::QuantityLine(e) => write!(f, "quantityLine: {}", e),
             CrawlerError::DeliveredMarker(e) => write!(f, "deliveredMarker: {}", e),
+            CrawlerError::KeepMailSubject(e) => write!(f, "keepMailSubject: {}", e),
         }
     }
 }
@@ -84,6 +88,8 @@ impl RegexCrawler {
             windowRules,
             blocks,
             deleteOrderDeliveredMails: cfg.deleteOrderDeliveredMails,
+            deleteProcessedMails: cfg.deleteProcessedMails,
+            keepMailSubject: compileRegex(&cfg.keepMailSubject).map_err(CrawlerError::KeepMailSubject)?,
         })
     }
 
@@ -137,8 +143,16 @@ impl Crawler for RegexCrawler {
         &self.namePrefix
     }
 
-    fn deletesDeliveredItems(&self) -> bool {
-        self.deleteOrderDeliveredMails
+    fn trashesAfterProcessing(&self, item: &CrawlItem, announcements: &[DeliveryAnnouncement]) -> bool {
+        if announcements.is_empty() || self.keepMailSubject.as_ref().is_some_and(|keep| keep.is_match(&item.title)) {
+            return false;
+        }
+        if self.deleteOrderDeliveredMails && announcements.iter().all(|a| a.delivered) {
+            return true;
+        }
+        // A block that is neither a window nor a delivery report was not understood - a cancellation,
+        // a return, a new kind of mail. The mail stays, so it can be read by its owner.
+        self.deleteProcessedMails && announcements.iter().all(|a| a.delivered || a.window.is_some())
     }
 
     fn findAnnouncements(&self, item: &CrawlItem) -> Vec<DeliveryAnnouncement> {
@@ -338,6 +352,8 @@ mod tests {
             productLine: Some(r"(?m)^\* (.+)$".to_string()),
             quantityLine: Some(r"Menge: (\d+)".to_string()),
             deleteOrderDeliveredMails: true,
+            deleteProcessedMails: false,
+            keepMailSubject: None,
         };
         RegexCrawler::new("amazon-mail", &cfg, testRules()).unwrap()
     }
@@ -470,5 +486,111 @@ mod tests {
         // Only the HTML part: the order number is there, but no package can be read from it.
         let item = mailItem(&[AMAZON_ARRIVAL_TODAY_HTML], localTime(2026, 11, 26, 11, 21));
         assert!(amazonBlockCrawler().findAnnouncements(&item).is_empty());
+    }
+
+    // ---------------------------- Moving processed mails to the trash ----------------------------
+
+    /// The Amazon crawler with `deleteProcessedMails`, keeping the order confirmations.
+    fn trashingCrawler(deleteProcessedMails: bool) -> RegexCrawler {
+        let cfg = CrawlerConfig {
+            namePrefix: Some("Amazon".to_string()),
+            receiver: Some("Patrick - Musterstadt".to_string()),
+            deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
+            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
+            deliveryDateFuture: vec!["Ankunft {Weekday}".to_string(), "Zustellung: {Weekday}".to_string()],
+            deliveredMarker: Some(r"\bzugestellt\b".to_string()),
+            productLine: Some(r"(?m)^\* (.+)$".to_string()),
+            quantityLine: Some(r"Menge: (\d+)".to_string()),
+            deleteOrderDeliveredMails: false,
+            deleteProcessedMails,
+            keepMailSubject: Some("^Bestellt:".to_string()),
+        };
+        RegexCrawler::new("amazon-mail", &cfg, testRules()).unwrap()
+    }
+
+    /// Whether the crawler moves this mail to the trash, with the given subject.
+    fn trashes(crawler: &RegexCrawler, text: &str, subject: &str, sentAt: chrono::DateTime<Local>) -> bool {
+        let mut item = plainMail(text, sentAt);
+        item.title = subject.to_string();
+        let announcements = crawler.findAnnouncements(&item);
+        crawler.trashesAfterProcessing(&item, &announcements)
+    }
+
+    #[test]
+    fn processedMailsGoToTheTrashExceptTheKeptOnes() {
+        let crawler = trashingCrawler(true);
+        let order = localTime(2026, 11, 23, 8, 55);
+        let inDelivery = localTime(2026, 11, 26, 11, 21);
+        assert!(trashes(
+            &crawler,
+            IN_DELIVERY_2026_11_26,
+            "In Zustellung: \u{201e}Wandteppich...\u{201c}",
+            inDelivery
+        ));
+        assert!(trashes(
+            &crawler,
+            DELIVERED_2026_11_26,
+            "Zugestellt: \u{201e}Wandteppich...\u{201c}",
+            inDelivery
+        ));
+        // The whitelist: the order confirmation is kept.
+        assert!(!trashes(
+            &crawler,
+            ORDER_2026_11_23,
+            "Bestellt: \u{201e}Wandteppich...\u{201c} und 4 weitere Artikel",
+            order
+        ));
+        // Without a match in the subject it would go as well - it was understood completely.
+        assert!(trashes(&crawler, ORDER_2026_11_23, "Your order", order));
+    }
+
+    #[test]
+    fn aMailThatWasNotUnderstoodStays() {
+        let crawler = trashingCrawler(true);
+        // A block for this receiver without a window and without a delivery report: a cancellation,
+        // a return, something new - nothing that may vanish unread.
+        let cancelled = "Storniert\nPatrick \u{2013} Musterstadt\nBestellnr.\n305-0000000-0000001\n* Kissen\n  Menge: 1\n";
+        assert!(!trashes(
+            &crawler,
+            cancelled,
+            "Storniert: \u{201e}Kissen\u{201c}",
+            localTime(2026, 11, 23, 8, 55)
+        ));
+        // Nothing for this receiver: not this crawler's mail at all.
+        let foreign = IN_DELIVERY_2026_11_26.replace("Patrick \u{2013} Musterstadt", "Erika \u{2013} Beispielort");
+        assert!(!trashes(&crawler, &foreign, "In Zustellung", localTime(2026, 11, 26, 11, 21)));
+    }
+
+    #[test]
+    fn withoutDeleteProcessedMailsOnlyDeliveryReportsGo() {
+        let crawler = trashingCrawler(false);
+        assert!(!trashes(
+            &crawler,
+            IN_DELIVERY_2026_11_26,
+            "In Zustellung",
+            localTime(2026, 11, 26, 11, 21)
+        ));
+        // `deleteOrderDeliveredMails` is off in this crawler as well.
+        assert!(!trashes(
+            &crawler,
+            DELIVERED_2026_11_26,
+            "Zugestellt",
+            localTime(2026, 11, 26, 17, 26)
+        ));
+
+        let deliveredOnly = amazonBlockCrawler();
+        assert!(trashes(
+            &deliveredOnly,
+            DELIVERED_2026_11_26,
+            "Zugestellt",
+            localTime(2026, 11, 26, 17, 26)
+        ));
+        assert!(!trashes(
+            &deliveredOnly,
+            IN_DELIVERY_2026_11_26,
+            "In Zustellung",
+            localTime(2026, 11, 26, 11, 21)
+        ));
     }
 }

@@ -69,8 +69,9 @@ a block means, `reconciler.rs` carries it out:
   processed by send time, not by UID, for the same reason.
 * A package whose window passes without a delivery report is **expired**, not done: Amazon is late
   now and then, and a later mail with a window still ahead brings its rule back. **Delivered** is final.
-* Deleting a rule because the package was delivered sends a notification (`bodyDeliveryDone`), which
-  says how far the order is (`{deliveryStatus}`, e.g. "2 of 3 packages received for this delivery").
+* Deleting a rule because the package was delivered sends a notification (`bodyDeliveryDone`); the
+  status table of the mail shows how far the order is (`{deliveryStatus}` says it in words, e.g. "2 of
+  3 packages received for this delivery").
 
 ### Fetching only what is new
 
@@ -227,7 +228,8 @@ the two do not span anything, since that would refuse every announcement.
   only the crawler whose `deliveryIdentifier` matches reports anything. Do **not** configure two
   sources on the same folder instead: they share the record of what has already been processed and
   would skip each other's mails.
-* `trashFolder` - optional, where the mails of a crawler with `deleteOrderDeliveredMails` go. Without
+* `trashFolder` - optional, where the mails of a crawler with `deleteOrderDeliveredMails` or
+  `deleteProcessedMails` go. Without
   it the mailbox the server marks as `\Trash` (RFC 6154) is used, else one named `Trash` or
   `Papierkorb`. The move is an IMAP `UID MOVE`; a server without `MOVE` gets copy, `\Deleted` and a
   `UID EXPUNGE` of exactly these mails.
@@ -293,11 +295,25 @@ the two do not span anything, since that would refuse every announcement.
   * `deleteOrderDeliveredMails` - default `false`. A mail in which every block is a delivery report
     (Amazon's "Zugestellt" mail) is moved to the trash folder of the mailbox once it is processed - it
     is only noise in the inbox. A mail that also announces a package, or has no block for `receiver`,
-    stays. Every move is in the service log ("Delivered mail moved to trash").
+    stays. Every move is in the service log ("Processed mail moved to trash").
 
   In block mode only the mail's `text/plain` part is read: it is linear and free of markup, while the
   HTML part puts tables, spans and invisible characters between the words. A mail without a plain
   text part is logged and skipped.
+
+* Cleaning up the inbox - both optional, for any crawler:
+  * `deleteProcessedMails` - default `false`. Every mail the crawler reported something in is moved to
+    the trash folder once it is processed: the notification mail says what it announced, and its status
+    table (see [notificationSinks](#notificationsinks)) keeps the overview. Two kinds of mail stay
+    nevertheless: one with a block that is neither a window nor a delivery report - a cancellation, a
+    return, a kind of mail the crawler does not know - and one whose changes the doorbell service did
+    not take (it was unreachable), so reading it again after an update or a re-scan can retry them.
+  * `keepMailSubject` - regex on the subject: a mail that matches is never moved, by neither of the two
+    delete options. `^Bestellt:` keeps Amazon's order confirmations - the one mail of an order that is
+    worth keeping, with prices and the link to the order.
+
+  Mind that a re-scan can only read what is still in the folder: with `deleteProcessedMails`, that is
+  the kept mails, so the windows of later mails are gone until the next mail about the package.
 
 ### notificationSinks
 
@@ -305,6 +321,13 @@ Every sink gets a `subject` and two body templates:
 
 * `bodyDeliveryExpected` - a rule was created or moved: a delivery is expected.
 * `bodyDeliveryDone` - a rule was deleted because (a package of) the delivery has arrived.
+
+The example config keeps them to one line each, as the status table below says the rest:
+
+```text
+Amazon 305-6949061-6502718 (2): door rule moved, 2026-12-16 15:15 - 2026-12-16 21:00 (previously 2026-12-16 12:30 - 2026-12-16 20:30)
+Amazon 305-6949061-6502718 (4): delivered, door rule deleted
+```
 
 Placeholders, in all three: `{event}` (`created`, `moved`, `deleted`), `{carrier}`, `{trackingNumber}`
 (with the package number if the order has several), `{deliveryDate}`, `{deliveryWindow}`,
@@ -323,8 +346,36 @@ All notifications of one poll cycle go out as **one mail** per sink: the subject
 first notification, with " (+N more)" if there are more, and the body holds the rendered body of each
 notification, separated by an empty line.
 
-Every mail ends with two parts that are not templates:
+The mails about one order form a **thread**: the first mail about a delivery id becomes the start of
+its thread, and every later one replies to it (`In-Reply-To` and `References`), so Thunderbird shows
+them together and the newest status table is at the end of the thread. A mail about several orders
+joins the thread of the one its subject names, and starts the thread of those that have none yet. The
+thread start is kept in the delivery database (table `notificationThreads`) and goes with the delivery.
+Gmail threads only mails with the same subject as well, which these do not have.
 
+Every mail ends with three parts that are not templates:
+
+* The **status table** of every delivery the mail talks about: one row per article of every package of
+  the order, not only the packages that changed. A carrier without article lists (DHL) gets one row
+  per parcel. Long titles are cut, so the table stays within 78 columns:
+
+  ```text
+  Amazon 305-6949061-6502718: 1 of 5 articles delivered
+  +-----+------------------------------------+---------------------------------+
+  | Pkg | Article                            | Status                          |
+  +-----+------------------------------------+---------------------------------+
+  | 1   | OPI INFINITE SHINE Blauer Nagel... | expected 2026-12-16 12:30-20:30 |
+  | 2   | IR RGB Stripe Controller 24 Key    | expected 2026-12-16 15:15-21:00 |
+  | 3   | LongBay Herren Warme Memory Foa... | expired                         |
+  |     | rawster Bio Rohkakao Pulver 1 k... | expired                         |
+  | 4   | BIROYAL Weihnachtskarten mit Um... | delivered                       |
+  +-----+------------------------------------+---------------------------------+
+  ```
+
+  `delivered` once a mail reported it, `expected` with the window while that is still ahead, `expired`
+  once the window passed without a delivery report. An expected article without a door rule (the
+  doorbell service could not be reached) is marked with `*` and a note below the table. `Pkg` is the
+  number in the tracking number and the rule name, `Amazon 305-6949061-6502718 (2)`.
 * `Next active delivery window: ...` - when the door opens next, over the rules of all deliveries:
   `None`, `Currently, active until 2026-12-10 20:00`, or the next window such as
   `2026-12-10 08:00 - 2026-12-10 20:00`. Overlapping windows count as one.
@@ -370,7 +421,9 @@ packages as blocks, so the crawler runs in block mode, see [Packages](#packages-
     "deliveredMarker": "\\bzugestellt\\b",
     "productLine": "(?m)^\\* (.+)$",
     "quantityLine": "Menge: (\\d+)",
-    "deleteOrderDeliveredMails": true
+    "deleteOrderDeliveredMails": true,
+    "deleteProcessedMails": true,
+    "keepMailSubject": "^Bestellt:"
 }
 ```
 
@@ -393,6 +446,7 @@ On `http://localhost:<httpPort>`, login with one of the configured `users`:
   that were looked at, including the ones with no delivery id in them. Per source a **Re-scan**
   button, which forgets its processed items, its read position and its deliveries so the next poll
   reads the folder again from `lookBackDays`. Existing rules are left alone - they delete themselves.
+  Mails moved to the trash (`deleteProcessedMails`, `deleteOrderDeliveredMails`) are not read again.
 * **Service log** - the persistent event log (`data/serviceLog.sqlite`), same layout as the doorbell's
   server log.
 

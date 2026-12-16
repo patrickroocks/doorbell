@@ -176,7 +176,7 @@ pub struct MailSourceConfig {
     /// reports something. Two sources on the same folder would not work - they share the record of
     /// what has already been processed and would skip each other's mails.
     pub crawlers: Vec<String>,
-    /// Where mails of a crawler with `deleteOrderDeliveredMails` are moved to. Without it, the mailbox
+    /// Where mails of a crawler with `deleteOrderDeliveredMails` or `deleteProcessedMails` are moved to. Without it, the mailbox
     /// the server marks as `\Trash` is used, else one named "Trash" or "Papierkorb".
     #[serde(default)]
     pub trashFolder: Option<String>,
@@ -261,6 +261,17 @@ pub struct CrawlerConfig {
     /// gone. A mail that also announces something is kept. Default false.
     #[serde(default)]
     pub deleteOrderDeliveredMails: bool,
+    /// Moves every mail of this crawler to the trash folder once it is processed - the notification
+    /// mail tells what it said, and keeps the overview. Only a mail whose every block was understood
+    /// (a window, or a delivery report) goes, and only if the doorbell took every change it caused.
+    /// `keepMailSubject` names the ones to keep. Default false.
+    #[serde(default)]
+    pub deleteProcessedMails: bool,
+    /// Regex on the subject of a mail: a match is never moved to the trash, whatever
+    /// `deleteProcessedMails` or `deleteOrderDeliveredMails` say - e.g. `^Bestellt:` keeps Amazon's
+    /// order confirmations.
+    #[serde(default)]
+    pub keepMailSubject: Option<String>,
 }
 
 /// One string or a list of strings, for config keys that grew from one value to several.
