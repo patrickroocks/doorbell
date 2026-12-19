@@ -26,6 +26,12 @@ class Config:
     # Fallback broker (normally the broker on the device itself), tried if the primary fails. Empty: none.
     brokerAddrFallback: str = ""
     mqttClientID: str = ""
+    # Silent mode: no popup and no sound on a ring, only the white dot in the tray icon. Set in the tray menu.
+    silentMode: bool = False
+
+    def connection_settings(self) -> tuple:
+        """The settings the connection depends on (not e.g. the silent mode)."""
+        return (self.wlanPattern, self.brokerAddr, self.brokerAddrFallback, self.mqttClientID)
 
     def broker_addrs(self) -> list[str]:
         return [addr for addr in (self.brokerAddr.strip(), self.brokerAddrFallback.strip()) if addr]
@@ -42,6 +48,7 @@ class Config:
             brokerAddr=str(obj.get("brokerAddr", default.brokerAddr)),
             brokerAddrFallback=str(obj.get("brokerAddrFallback", default.brokerAddrFallback)),
             mqttClientID=str(obj.get("mqttClientID", default.mqttClientID)),
+            silentMode=obj.get("silentMode") is True,
         )
 
 

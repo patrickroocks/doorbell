@@ -28,6 +28,8 @@ SHADOW_MARGIN = 18
 class RingPopup(QWidget):
     # The popup was hidden (acknowledged here or elsewhere).
     closed = Signal()
+    # The user acknowledged the ring here (Dismiss/OK, Escape, or the door was opened).
+    dismissed = Signal()
 
     def __init__(self, conn: DeviceConnection) -> None:
         super().__init__(
@@ -138,6 +140,7 @@ class RingPopup(QWidget):
         """Acknowledges the ring on the device and hides the popup."""
         self.conn.send(Command.ACK_RING)
         self.hide_popup()
+        self.dismissed.emit()
 
     def hide_popup(self) -> None:
         """Hides the popup without acknowledging (e.g. the ring was acknowledged elsewhere)."""

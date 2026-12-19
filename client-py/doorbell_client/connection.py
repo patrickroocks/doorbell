@@ -120,8 +120,9 @@ class DeviceConnection(QObject):
         self._mqtt_connect()
 
     def apply_config(self, config: Config) -> None:
-        if config != self.config:
-            self.config = config
+        reconnect = config.connection_settings() != self.config.connection_settings()
+        self.config = config
+        if reconnect:
             self.reconnect()
 
     def set_server_online(self, online: bool | None) -> None:

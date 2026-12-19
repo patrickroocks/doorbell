@@ -4,15 +4,21 @@ The PC client shows door rings and controls the door buzzer. It replaces the Qt 
 
 It sits in the system tray. The tray icon imitates the LEDs of the device:
 
-| Icon | Meaning |
-| --- | --- |
-| crossed-out grey bell | not connected to the device |
-| grey bell | connected |
-| yellow bell | a ring is active and not acknowledged yet |
-| orange dot top left | auto-buzz by a rule of the doorbell server is active |
-| green dot top right | device auto-buzz is on |
+| Icon                     | Meaning                                                          |
+| ------------------------ | ---------------------------------------------------------------- |
+| crossed-out grey bell    | not connected to the device                                      |
+| grey bell                | connected                                                        |
+| yellow bell              | a ring is active and not acknowledged yet                        |
+| orange dot top left      | auto-buzz by a rule of the doorbell server is active             |
+| green dot top right      | device auto-buzz is on                                           |
+| white dot bottom left    | a ring is not acknowledged yet, like the white LED of the device |
+| small grey x in the bell | silent mode is on                                                |
 
-On a ring, a popup appears top right with "Open door" (only if the device did not open the door itself) and "Dismiss". The tray menu offers the device auto-buzz toggle and the window "Config & Diagnostics" (connection, doorbell server online/offline with a link to its web UI, auto-buzz states, device start time, ring/buzz log, raw data, client settings). The doorbell server is looked for at the primary MQTT broker address, port 3001 (`/serviceState`). Everything else is configured in the web UI of the doorbell server.
+On a ring, a popup appears top right with "Open door" (only if the device did not open the door itself) and "Dismiss", and an alarm sound plays. The white dot stays until the ring is acknowledged: with "Dismiss" in the popup, with "Acknowledge Ring" in the tray menu (greyed out if there is no unacknowledged ring), or on the device or by another controller. Acknowledging here also turns off the LED on the device.
+
+In silent mode (checkbox "Silent Mode" in the tray menu, kept after a restart) there is no popup and no sound, only the white dot. Switching to silent mode closes an open popup; switching back does not show a popup for rings that happened in silent mode. The device still rings the external bell. The client cannot ask the device whether a ring is active: a ring or an acknowledgement while the client was disconnected is not reflected by the dot.
+
+The tray menu also offers the device auto-buzz toggle and the window "Config & Diagnostics" (connection, doorbell server online/offline with a link to its web UI, auto-buzz states, device start time, ring/buzz log, raw data, client settings). The doorbell server is looked for at the primary MQTT broker address, port 3001 (`/serviceState`). Everything else is configured in the web UI of the doorbell server.
 
 ## Installation
 
@@ -74,18 +80,17 @@ Windows: put a shortcut to `run-doorbell-client.bat` into the autostart folder (
 
 The settings are made in the window "Config & Diagnostics" and stored in `config.json` in the user config directory (`~/.config/doorbell-client/` or `%LOCALAPPDATA%\doorbell-client\`), or in the file given with `--config`.
 
-| Key | Meaning |
-| --- | --- |
-| `brokerAddr` | MQTT broker tried first, normally Mosquitto on the Raspberry Pi. |
-| `brokerAddrFallback` | MQTT broker tried if the first fails, normally the broker on the device. Empty: none. |
-| `wlanPattern` | Regular expression for the WiFi SSID; the client only connects in matching WiFis. `.*` (default) or empty: no WiFi check, e.g. for a PC with Ethernet only. |
-| `mqttClientID` | MQTT client ID, unique per client. |
+| Key                  | Meaning                                                                                                                                                     |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `brokerAddr`         | MQTT broker tried first, normally Mosquitto on the Raspberry Pi.                                                                                            |
+| `brokerAddrFallback` | MQTT broker tried if the first fails, normally the broker on the device. Empty: none.                                                                       |
+| `wlanPattern`        | Regular expression for the WiFi SSID; the client only connects in matching WiFis. `.*` (default) or empty: no WiFi check, e.g. for a PC with Ethernet only. |
+| `mqttClientID`       | MQTT client ID, unique per client.                                                                                                                          |
+| `silentMode`         | `true`: silent mode, set in the tray menu.                                                                                                                  |
 
 A broker "fails" if it is not reachable or if the device does not answer `ping` there within 5 s; then the other one is tried. After losing a working connection, the client starts again with the first broker. The client never asks the device to reboot, that is left to the doorbell server.
 
 The SSID is determined with `iwgetid` or, if not installed, `nmcli` on Linux and `netsh` on Windows. On Windows 11 (24H2 and newer), `netsh` may only show the SSID if location access is allowed for desktop apps; otherwise use the pattern `.*`.
-
-The keys are the same as in the Qt client, so its `client-release/config.json` can be copied.
 
 ## Protocol notes
 

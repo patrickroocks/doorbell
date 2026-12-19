@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
@@ -346,7 +348,9 @@ class MainWindow(QWidget):
         self._client_id.setText(config.mqttClientID)
 
     def _apply_settings(self) -> None:
-        config = Config(
+        # replace(): keeps the settings made elsewhere (silent mode in the tray menu).
+        config = replace(
+            self.cfg_store.config,
             wlanPattern=self._wlan_pattern.text().strip(),
             brokerAddr=self._broker.text().strip(),
             brokerAddrFallback=self._broker_fallback.text().strip(),
