@@ -61,7 +61,7 @@
         "dhl-mail": {
             "namePrefix": "DHL",
             "deliveryIdentifier": "piececode=([A-Za-z0-9]+)",
-            "deliveryDateToday": "heute zwischen {HH:MM} - {HH:MM} Uhr",
+            "deliveryDateToday": "heute zwischen {Time} - {Time} Uhr",
             "deliveryDateFuture": "am {Weekday}, den {DD.MM}"
         }
     }

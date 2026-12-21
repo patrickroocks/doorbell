@@ -126,7 +126,7 @@ fn findTodayWindow(text: &str, pattern: &DatePattern, rules: &WindowRules, sentA
     // Two times are needed to span a window; a pattern with fewer is a config mistake.
     let [(fromHour, fromMinute), (toHour, toMinute)] = times[..] else {
         warn!(
-            "Pattern \"{}\" has to contain two {{HH:MM}} placeholders, found {}",
+            "Pattern \"{}\" has to contain two {{HH:MM}} / {{Time}} placeholders, found {}",
             pattern.pattern(),
             times.len()
         );

@@ -451,8 +451,8 @@ mod tests {
         let mut notification = DeliveryNotification {
             event: DeliveryEvent::RuleMoved,
             carrier: "Amazon",
-            trackingNumber: "305-6949061-6502718 (2)",
-            deliveryId: "305-6949061-6502718",
+            trackingNumber: "305-6666666-6666666 (2)",
+            deliveryId: "305-6666666-6666666",
             foundIn: FoundIn {
                 sourceName: "mail",
                 itemTitle: "In Zustellung",
@@ -460,7 +460,7 @@ mod tests {
                 itemSentAt: sentAt(),
             },
             ruleId: 7,
-            ruleName: "Amazon 305-6949061-6502718 (2)",
+            ruleName: "Amazon 305-6666666-6666666 (2)",
             window: &later,
             previousWindow: Some(&earlier),
             remainingRules: Some(3),
@@ -473,19 +473,19 @@ mod tests {
 
         assert_eq!(
             render(expected, &valuesOf(&notification)).unwrap(),
-            "Amazon 305-6949061-6502718 (2): door rule moved, 2026-12-09 15:15 - 2026-12-09 21:00 \
+            "Amazon 305-6666666-6666666 (2): door rule moved, 2026-12-09 15:15 - 2026-12-09 21:00 \
              (previously 2026-12-09 08:00 - 2026-12-09 20:00)"
         );
         notification.event = DeliveryEvent::RuleCreated;
         notification.previousWindow = None;
         assert_eq!(
             render(expected, &valuesOf(&notification)).unwrap(),
-            "Amazon 305-6949061-6502718 (2): door rule created, 2026-12-09 15:15 - 2026-12-09 21:00"
+            "Amazon 305-6666666-6666666 (2): door rule created, 2026-12-09 15:15 - 2026-12-09 21:00"
         );
         notification.event = DeliveryEvent::RuleDeleted;
         assert_eq!(
             render(done, &valuesOf(&notification)).unwrap(),
-            "Amazon 305-6949061-6502718 (2): delivered, door rule deleted"
+            "Amazon 305-6666666-6666666 (2): delivered, door rule deleted"
         );
     }
 
@@ -496,16 +496,16 @@ mod tests {
         let mut notification = DeliveryNotification {
             event: DeliveryEvent::RuleDeleted,
             carrier: "Amazon",
-            trackingNumber: "305-8710311-8675537 (3)",
-            deliveryId: "305-8710311-8675537",
+            trackingNumber: "305-7777777-7777777 (3)",
+            deliveryId: "305-7777777-7777777",
             foundIn: FoundIn {
                 sourceName: "mail[mail.example.de/Inbox]",
-                itemTitle: "Zugestellt: \"Makimoo Kopfkissen\"",
+                itemTitle: "Zugestellt: \"product 1\"",
                 itemSender: "Amazon.de <shipment-tracking@amazon.de>",
                 itemSentAt: sentAt,
             },
             ruleId: 42,
-            ruleName: "Amazon 305-8710311-8675537 (3)",
+            ruleName: "Amazon 305-7777777-7777777 (3)",
             window: &window,
             previousWindow: None,
             remainingRules: Some(2),
@@ -517,9 +517,9 @@ mod tests {
                         Found in: {source}, \"{itemTitle}\" from {itemSender}, {itemDate}.";
         assert_eq!(
             render(template, &valuesOf(&notification)).unwrap(),
-            "Delivery for Amazon tracking number 305-8710311-8675537 (3) has been partially completed\n\
-             AutoBuzz-Rule \"Amazon 305-8710311-8675537 (3)\" (id 42) was removed in Doorbell-Server. 1 of 3 packages \
-             received for this delivery\nFound in: mail[mail.example.de/Inbox], \"Zugestellt: \"Makimoo Kopfkissen\"\" \
+            "Delivery for Amazon tracking number 305-7777777-7777777 (3) has been partially completed\n\
+             AutoBuzz-Rule \"Amazon 305-7777777-7777777 (3)\" (id 42) was removed in Doorbell-Server. 1 of 3 packages \
+             received for this delivery\nFound in: mail[mail.example.de/Inbox], \"Zugestellt: \"product 1\"\" \
              from Amazon.de <shipment-tracking@amazon.de>, 2026-12-09 17:26."
         );
 

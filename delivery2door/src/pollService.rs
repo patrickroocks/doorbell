@@ -192,6 +192,8 @@ impl PollService {
                 // Every crawler of the source sees every item: one folder can hold the announcements
                 // of several carriers, and only the crawler whose identifier matches reports anything.
                 let mut deliveryIds: Vec<String> = Vec::new();
+                // What the item came to, over all crawlers - the "Processing result" of the web UI.
+                let mut results: Vec<String> = Vec::new();
                 // Whether the item goes to the trash: only if every crawler that reported something
                 // asks for it, and the doorbell took everything it caused. `None` while no crawler
                 // has reported anything.
@@ -241,7 +243,9 @@ impl PollService {
                         itemSender: &item.sender,
                         sentAt: item.sentAt,
                     };
-                    let settled = self.reconciler.handleAnnouncements(&origin, &announcements, Local::now()).await;
+                    let outcome = self.reconciler.handleAnnouncements(&origin, &announcements, Local::now()).await;
+                    let settled = outcome.settled;
+                    results.extend(outcome.results);
                     if crawlerTrashes && !settled {
                         info!("  kept, the doorbell service did not take every change: {}", item.description);
                     }
@@ -259,7 +263,12 @@ impl PollService {
                     // never downloaded again.
                     debug!("  no delivery id in: {}", item.description);
                 }
-                self.recordProcessed(source.name(), item, deliveryIds);
+                let result = if results.is_empty() {
+                    "nothing found".to_string()
+                } else {
+                    results.join("; ")
+                };
+                self.recordProcessed(source.name(), item, deliveryIds, result);
                 itemCount += 1;
                 if trashItem == Some(true) {
                     toTrash.push(item);
@@ -328,7 +337,7 @@ impl PollService {
     }
 
     /// Remembers an item as processed, so neither its body nor its content is ever fetched again.
-    fn recordProcessed(&self, sourceName: &str, item: &CrawlItem, deliveryIds: Vec<String>) {
+    fn recordProcessed(&self, sourceName: &str, item: &CrawlItem, deliveryIds: Vec<String>, result: String) {
         self.processedItems.recordProcessed(&ProcessedItem {
             itemId: item.itemId.clone(),
             sourceName: sourceName.to_string(),
@@ -336,6 +345,7 @@ impl PollService {
             description: item.description.clone(),
             processedAt: Local::now(),
             deliveryIds,
+            result,
         });
     }
 

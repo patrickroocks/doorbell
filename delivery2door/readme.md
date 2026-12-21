@@ -104,8 +104,9 @@ The date parsing has three parts:
 
 * `src/util/textNormalize.rs` reduces mail text to a plain sentence - the announcement is torn apart
   by bold markers, line breaks and non-breaking spaces encoded as `=C2=A0`.
-* `src/crawlers/datePattern.rs` compiles a readable config pattern with `{Weekday}`, `{DD.MM}` and
-  `{HH:MM}` placeholders into a regex. Literal spaces match any whitespace.
+* `src/crawlers/datePattern.rs` compiles a readable config pattern with `{Weekday}`, `{DD.MM}`,
+  `{HH:MM}` and `{Time}` placeholders into a regex. Literal spaces match any whitespace, a `-` between
+  two times any dash or `bis`.
 * `src/crawlers/deliveryWindow.rs` turns a match into a `from`/`to` window. Its reference time is the
   mail's `Date` header, not the clock: "heute" means the day the mail was *sent*, and that also
   completes a "05.01." with the right year. It is passed in, which is what makes it unit-testable.
@@ -176,7 +177,7 @@ cargo build --release
     "crawlers": {
         "dhl-mail": {
             "deliveryIdentifier": "piececode=([A-Za-z0-9]+)",
-            "deliveryDateToday": "heute zwischen {HH:MM} - {HH:MM} Uhr",
+            "deliveryDateToday": "heute zwischen {Time} - {Time} Uhr",
             "deliveryDateFuture": "am {Weekday}, den {DD.MM}"
         }
     }
@@ -254,10 +255,18 @@ the two do not span anything, since that would refuse every announcement.
   | `{Weekday}`     | a German weekday name            | `Mittwoch` |
   | `{RelativeDay}` | a day named relative to the mail | `morgen`   |
   | `{DD.MM}`       | day and month                    | `12.08`    |
-  | `{HH:MM}`       | a time of day                    | `13:45`    |
+  | `{HH:MM}`       | a time of day, exactly so        | `13:45`    |
+  | `{Time}`        | a time of day, any usual form    | `12h`, `12`, `12 Uhr`, `12:30`, `12.30` |
 
   A run of spaces in the pattern matches any whitespace, so line breaks inside the announcement do
-  not break the match. Every other character is literal - `.` and `(` need no escaping.
+  not break the match. A `-` standing between two placeholders (`{Time} - {Time}`) matches any dash
+  or `bis`, with or without whitespace around it. Every other character is literal - `.` and `(` need
+  no escaping.
+
+  Prefer `{Time}` for a time span: carriers change how they write it. Amazon wrote
+  `Zustellung heute 15:15 - 18:15` and later `Zustellung heute 12h - 16h`; the pattern
+  `Zustellung heute {Time} - {Time}` takes both, as well as `12-16 Uhr` or `12 Uhr bis 16 Uhr`. A
+  `{Time}` without minutes is the full hour.
 
   Keep a pattern as short as the announcement allows. The normalization removes the mail's own
   formatting, but not HTML markup - DHL's newer mails put HTML in the `text/plain` part as well, so
@@ -266,7 +275,7 @@ the two do not span anything, since that would refuse every announcement.
 
   They are checked most-precise-first, and the first one that matches decides:
 
-  1. `deliveryDateToday` needs two `{HH:MM}`; the window is those two times on the day the mail was
+  1. `deliveryDateToday` needs two `{HH:MM}` or `{Time}`; the window is those two times on the day the mail was
      **sent**, widened by `toleranceMinutes` on both sides.
   2. `deliveryDateRelativeDay` needs a `{RelativeDay}` (`heute`, `morgen`, `uebermorgen`); the window
      is the whole of that day, counted from the send day.
@@ -280,7 +289,7 @@ the two do not span anything, since that would refuse every announcement.
   enough already. Whichever of the three matched, the window is narrowed to those same hours of the
   day it starts on afterwards, so the tolerance can never push a rule into the night.
 
-  A `{HH:MM}` of `24:00` is read as the end of the day.
+  A time of `24:00` (or `24h`) is read as the end of the day.
 
 * Block mode, for mails that list several packages - all optional, `productLine` switches it on:
   * `productLine` - regex of one product line, group 1 is the title, e.g. `(?m)^\* (.+)$`.
@@ -325,8 +334,8 @@ Every sink gets a `subject` and two body templates:
 The example config keeps them to one line each, as the status table below says the rest:
 
 ```text
-Amazon 305-6949061-6502718 (2): door rule moved, 2026-12-16 15:15 - 2026-12-16 21:00 (previously 2026-12-16 12:30 - 2026-12-16 20:30)
-Amazon 305-6949061-6502718 (4): delivered, door rule deleted
+Amazon 305-6666666-6666666 (2): door rule moved, 2026-12-16 15:15 - 2026-12-16 21:00 (previously 2026-12-16 12:30 - 2026-12-16 20:30)
+Amazon 305-6666666-6666666 (4): delivered, door rule deleted
 ```
 
 Placeholders, in all three: `{event}` (`created`, `moved`, `deleted`), `{carrier}`, `{trackingNumber}`
@@ -360,22 +369,22 @@ Every mail ends with three parts that are not templates:
   per parcel. Long titles are cut, so the table stays within 78 columns:
 
   ```text
-  Amazon 305-6949061-6502718: 1 of 5 articles delivered
+  Amazon 305-6666666-6666666: 1 of 5 articles delivered
   +-----+------------------------------------+---------------------------------+
   | Pkg | Article                            | Status                          |
   +-----+------------------------------------+---------------------------------+
-  | 1   | OPI INFINITE SHINE Blauer Nagel... | expected 2026-12-16 12:30-20:30 |
-  | 2   | IR RGB Stripe Controller 24 Key    | expected 2026-12-16 15:15-21:00 |
-  | 3   | LongBay Herren Warme Memory Foa... | expired                         |
-  |     | rawster Bio Rohkakao Pulver 1 k... | expired                         |
-  | 4   | BIROYAL Weihnachtskarten mit Um... | delivered                       |
+  | 1   | product 1 with a very long titl... | expected 2026-12-16 12:30-20:30 |
+  | 2   | product 2                          | expected 2026-12-16 15:15-21:00 |
+  | 3   | product 3                          | expired                         |
+  |     | product 4                          | expired                         |
+  | 4   | product 5                          | delivered                       |
   +-----+------------------------------------+---------------------------------+
   ```
 
   `delivered` once a mail reported it, `expected` with the window while that is still ahead, `expired`
   once the window passed without a delivery report. An expected article without a door rule (the
   doorbell service could not be reached) is marked with `*` and a note below the table. `Pkg` is the
-  number in the tracking number and the rule name, `Amazon 305-6949061-6502718 (2)`.
+  number in the tracking number and the rule name, `Amazon 305-6666666-6666666 (2)`.
 * `Next active delivery window: ...` - when the door opens next, over the rules of all deliveries:
   `None`, `Currently, active until 2026-12-10 20:00`, or the next window such as
   `2026-12-10 08:00 - 2026-12-10 20:00`. Overlapping windows count as one.
@@ -388,7 +397,7 @@ All of them come out of the same `regexCrawler`, only the config differs:
 | Crawler       | Senders                                                                                                                      | Id                                                     | Announcements                                                                                                     |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
 | `dhl-mail`    | `@dhl.de`                                                                                                                    | `piececode=...`                                        | `heute zwischen 13:45 - 15:15 Uhr ...`, `am Mittwoch, den 12.08.`                                                 |
-| `amazon-mail` | `@amazon.de` - Amazon writes from `shipment-tracking@`, `versandbestaetigung@`, `bestellbestaetigung@`, `order-update@`, ... | `Bestellnr. 302-5555555-5555555`, one rule per package | `Zustellung heute 15:15 - 18:15`, `Ankunft morgen`, `Ankunft Mittwoch`, `Zustellung: Freitag`, `Heute zugestellt` |
+| `amazon-mail` | `@amazon.de` - Amazon writes from `shipment-tracking@`, `versandbestaetigung@`, `bestellbestaetigung@`, `order-update@`, ... | `Bestellnr. 302-5555555-5555555`, one rule per package | `Zustellung heute 15:15 - 18:15`, `Zustellung heute 12h - 16h`, `Ankunft morgen`, `Ankunft Mittwoch`, `Zustellung: Freitag`, `Heute zugestellt` |
 | `dpd-mail`    | `@service.dpd.de`                                                                                                            | `parcelno=MPS01234567890123...`                        | `heute zwischen 13:11 und 15:11 Uhr`                                                                              |
 
 DPD sends an HTML-only mail ("Predict") on the delivery day. Its tracking links carry the parcel
@@ -399,7 +408,7 @@ that the mail also shows, so `DPD 01234567890123`:
 "dpd-mail": {
     "namePrefix": "DPD",
     "deliveryIdentifier": "dpd\\.de/[^\"\\s]*parcelno=(?:MPS)?([0-9]{14})",
-    "deliveryDateToday": "zwischen {HH:MM} und {HH:MM} Uhr"
+    "deliveryDateToday": "zwischen {Time} und {Time} Uhr"
 }
 ```
 
@@ -407,7 +416,7 @@ The pattern starts at `zwischen` because DPD puts a `<span>` between `heute` and
 
 Amazon sends the order confirmation (`Zustellung: Freitag` or `Ankunft Mittwoch`), the shipping
 confirmation (`Ankunft morgen`), the `In Zustellung` mail on the delivery day (`Ankunft heute`, or a
-precise `Zustellung heute 15:15 - 18:15`) and the `Zugestellt` mail. Every one of them lists the
+precise `Zustellung heute 15:15 - 18:15` or `Zustellung heute 12h - 16h`) and the `Zugestellt` mail. Every one of them lists the
 packages as blocks, so the crawler runs in block mode, see [Packages](#packages-amazon):
 
 ```json
@@ -415,7 +424,7 @@ packages as blocks, so the crawler runs in block mode, see [Packages](#packages-
     "namePrefix": "Amazon",
     "receiver": "Patrick - Musterstadt",
     "deliveryIdentifier": "Bestellnr\\.(?:\\s|<[^>]*>|\\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})",
-    "deliveryDateToday": "Zustellung heute {HH:MM} - {HH:MM}",
+    "deliveryDateToday": "Zustellung heute {Time} - {Time}",
     "deliveryDateRelativeDay": "Ankunft {RelativeDay}",
     "deliveryDateFuture": ["Ankunft {Weekday}", "Zustellung: {Weekday}"],
     "deliveredMarker": "\\bzugestellt\\b",
@@ -443,7 +452,11 @@ On `http://localhost:<httpPort>`, login with one of the configured `users`:
   service could not be reached (the next mail about the package tries again). Every other row says
   `deleted`: removed on delivery, or by the doorbell itself at the end of the window. States: `active`, `expired` (window passed without a delivery report), `delivered` and
   `done`. Below it the mails
-  that were looked at, including the ones with no delivery id in them. Per source a **Re-scan**
+  that were looked at, including the ones with no delivery id in them, each with its **processing
+  result**: what it did per delivery or package (`302-1111111-1111111 (2): window updated,
+  2026-12-21 10:00-18:00`, `rule created, ...`, `unchanged`, `delivered`, ...), `no delivery window
+  found` for an announcement no date pattern matched - the sign that a pattern needs an update - and
+  `nothing found` for a mail without a delivery id. Per source a **Re-scan**
   button, which forgets its processed items, its read position and its deliveries so the next poll
   reads the folder again from `lookBackDays`. Existing rules are left alone - they delete themselves.
   Mails moved to the trash (`deleteProcessedMails`, `deleteOrderDeliveredMails`) are not read again.

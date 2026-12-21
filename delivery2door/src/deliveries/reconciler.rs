@@ -5,14 +5,14 @@ use crate::deliveries::announcementStore::{AnnouncementState, AnnouncementStore,
 use crate::deliveries::nextWindow::describeNextWindow;
 use crate::deliveries::packagePlanner::{BlockOrigin, PackagePlan, RuleAction, packageLabel, planAnnouncement, planDelivery};
 use crate::deliveries::ruleMapper::ruleSpecForWindow;
-use crate::deliveries::statusTable::{DeliveryStatus, renderStatusTables};
+use crate::deliveries::statusTable::{DeliveryStatus, renderStatusTables, windowText};
 use crate::doorbell::ruleApiClient::{ApiError, RuleApiClient};
 use crate::logger::eventTypes::{LogEvent, LogEventType};
 use crate::notifications::notifier::{DeliveryEvent, DeliveryNotification, FoundIn, PackageProgress, SharedNotifier};
 
 use chrono::{DateTime, Local};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
@@ -65,6 +65,17 @@ impl<'a> AnnouncementOrigin<'a> {
     }
 }
 
+/// What handling the announcements of one item came to.
+#[derive(Debug, Default)]
+pub struct ItemOutcome {
+    /// Whether the doorbell service took every change the item caused. If not, the item must stay
+    /// where it is: reading it again (after an update, or a re-scan) is what retries.
+    pub settled: bool,
+    /// What happened, one entry per delivery or package, e.g. "302-1111111-1111111 (2): window
+    /// updated" - the "Processing result" of the web UI.
+    pub results: Vec<String>,
+}
+
 pub struct Reconciler {
     store: AnnouncementStore,
     /// Shared with the HTTP server, which uses the same client to report whether the doorbell can be
@@ -76,6 +87,9 @@ pub struct Reconciler {
     /// How many calls to the doorbell service failed so far. Only compared before and after an item,
     /// see `handleAnnouncements`.
     apiFailures: AtomicUsize,
+    /// What the item being handled came to so far, see `noteResult`. Like `apiFailures` only
+    /// meaningful within `handleAnnouncements`.
+    itemResults: Mutex<Vec<String>>,
 }
 
 impl Reconciler {
@@ -93,6 +107,7 @@ impl Reconciler {
             notifier,
             logTx,
             apiFailures: AtomicUsize::new(0),
+            itemResults: Mutex::new(Vec::new()),
         }
     }
 
@@ -101,16 +116,17 @@ impl Reconciler {
     /// Items reach this in arrival order, so for two mails about the same parcel the later one wins -
     /// which is what a postponed delivery needs, even though its window may be wider.
     ///
-    /// Returns whether the doorbell service took every change the item caused. If not, the item must
-    /// stay where it is: reading it again (after an update, or a re-scan) is what retries.
+    /// Returns whether the doorbell service took every change the item caused, and what the item
+    /// came to.
     pub async fn handleAnnouncements(
         &self,
         origin: &AnnouncementOrigin<'_>,
         announcements: &[FoundAnnouncement],
         now: DateTime<Local>,
-    ) -> bool {
+    ) -> ItemOutcome {
         // Only the poll service calls this, one item after the other, so nothing else counts meanwhile.
         let failuresBefore = self.apiFailures.load(Ordering::Relaxed);
+        self.itemResults.lock().unwrap().clear();
         for announcement in announcements {
             if announcement.products.is_empty() {
                 self.handleOne(origin, announcement, now).await;
@@ -118,7 +134,24 @@ impl Reconciler {
                 self.handlePackage(origin, announcement, now).await;
             }
         }
-        self.apiFailures.load(Ordering::Relaxed) == failuresBefore
+        ItemOutcome {
+            settled: self.apiFailures.load(Ordering::Relaxed) == failuresBefore,
+            results: std::mem::take(&mut *self.itemResults.lock().unwrap()),
+        }
+    }
+
+    /// Remembers what the item being handled did to a delivery or package, for its processing result.
+    /// The same note twice - several blocks of one package - is kept once.
+    fn noteResult(&self, label: &str, what: &str) {
+        let note = format!("{}: {}", label, what);
+        let mut results = self.itemResults.lock().unwrap();
+        if !results.contains(&note) {
+            results.push(note);
+        }
+    }
+
+    fn resultCount(&self) -> usize {
+        self.itemResults.lock().unwrap().len()
     }
 
     /// Sends the notifications collected since the last call - one message per sink. Called by the
@@ -173,6 +206,7 @@ impl Reconciler {
         let Some(window) = &announcement.window else {
             // A delivery id without a date is not actionable: there is no window to open the door in.
             debug!("Delivery {} has no announced window, nothing to do", deliveryId);
+            self.noteResult(deliveryId, "no delivery window found");
             return;
         };
 
@@ -190,12 +224,14 @@ impl Reconciler {
             // The delivery is over. Its mails stay in the folder, and they must never bring it back.
             Some(entry) if entry.state == AnnouncementState::Done => {
                 debug!("Delivery {} is already done, ignoring the announcement", deliveryId);
+                self.noteResult(deliveryId, "already done");
                 return;
             }
             // Exactly what the doorbell service already knows. Without a rule it knows nothing, so that
             // case goes on and tries to create one.
             Some(entry) if entry.ruleId.is_some() && entry.window == *window => {
                 debug!("Delivery {} is unchanged, no call to the doorbell service", deliveryId);
+                self.noteResult(deliveryId, "unchanged");
                 return;
             }
             _ => {}
@@ -208,6 +244,7 @@ impl Reconciler {
             Ok(spec) => spec,
             Err(e) => {
                 debug!("Delivery {} not turned into a rule: {}", deliveryId, e);
+                self.noteResult(deliveryId, &format!("no rule, {}", e));
                 self.logEvent(
                     LogEventType::DeliveryNotUsable,
                     format!("Delivery {}: {} ({})", deliveryId, e, window),
@@ -274,6 +311,7 @@ impl Reconciler {
         match created {
             Ok(ruleId) => {
                 info!("Delivery {}: created doorbell rule {} for {}", deliveryId, ruleId, window);
+                self.noteResult(deliveryId, &format!("rule created, {}", windowText(window)));
                 self.logEvent(
                     LogEventType::RuleCreated,
                     format!("Rule {} for delivery {} ({})", ruleId, deliveryId, window),
@@ -301,6 +339,7 @@ impl Reconciler {
                 // happens with the next *new* mail about this delivery - or after an update, which
                 // reads the mails of the day again. A longer outage needs a re-scan.
                 error!("Delivery {}: could not create the doorbell rule: {}", deliveryId, e);
+                self.noteResult(deliveryId, "rule not created, doorbell service failed");
                 self.apiFailed(format!("Creating a rule for delivery {} failed: {}", deliveryId, e)).await;
             }
         }
@@ -325,6 +364,7 @@ impl Reconciler {
                     "Delivery {}: doorbell rule {} moved from {} to {}",
                     entry.deliveryId, ruleId, entry.window, window
                 );
+                self.noteResult(&entry.deliveryId, &format!("window updated, {}", windowText(window)));
                 self.logEvent(
                     LogEventType::DeliveryWindowChanged,
                     format!("Delivery {}: {} -> {}", entry.deliveryId, entry.window, window),
@@ -358,6 +398,7 @@ impl Reconciler {
                     "Delivery {}: doorbell rule {} no longer exists, the delivery counts as done",
                     entry.deliveryId, ruleId
                 );
+                self.noteResult(&entry.deliveryId, "rule gone, delivery done");
                 self.logEvent(
                     LogEventType::RuleGone,
                     format!("Rule {} for delivery {} no longer exists", ruleId, entry.deliveryId),
@@ -370,6 +411,7 @@ impl Reconciler {
                     "Delivery {}: could not update the doorbell rule {}: {}",
                     entry.deliveryId, ruleId, e
                 );
+                self.noteResult(&entry.deliveryId, "window not updated, doorbell service failed");
                 self.apiFailed(format!("Updating rule {} for delivery {} failed: {}", ruleId, entry.deliveryId, e)).await;
             }
         }
@@ -426,13 +468,35 @@ impl Reconciler {
             )
         } else {
             debug!("Package of {} has no announced window, nothing to do", deliveryId);
+            self.noteResult(deliveryId, "no delivery window found");
             return;
         };
         if plan.packages.is_empty() {
             debug!("Package of {} is unchanged ({})", deliveryId, origin.itemDescription);
+            self.noteResult(
+                deliveryId,
+                if announcement.delivered {
+                    "delivery already known"
+                } else {
+                    "unchanged"
+                },
+            );
             return;
         }
+        let resultsBefore = self.resultCount();
         self.executePlan(origin, deliveryId, &packages, plan, now).await;
+        // A plan without a rule to touch: the same mail read again, or a package of a window already over.
+        if self.resultCount() == resultsBefore {
+            let passed = announcement.window.as_ref().is_some_and(|window| !announcement.delivered && window.to <= now);
+            self.noteResult(
+                deliveryId,
+                if passed {
+                    "no rule, the delivery window has already ended"
+                } else {
+                    "unchanged"
+                },
+            );
+        }
     }
 
     /// Carries out a plan: the doorbell calls first, then the packages are stored as they turned out.
@@ -492,6 +556,9 @@ impl Reconciler {
                             } else {
                                 "its products come with another package"
                             };
+                            if !delivered {
+                                self.noteResult(&label, "rule deleted, products moved to another package");
+                            }
                             self.logEvent(
                                 LogEventType::RuleDeleted,
                                 format!("Rule {} for package {} deleted: {}", ruleId, label, why),
@@ -504,6 +571,7 @@ impl Reconciler {
                         Err(e) => {
                             // The rule stays until the end of its window, when the doorbell deletes it.
                             error!("Package {}: could not delete the doorbell rule {}: {}", label, ruleId, e);
+                            self.noteResult(&label, "rule not deleted, doorbell service failed");
                             self.apiFailed(format!("Deleting rule {} for package {} failed: {}", ruleId, label, e)).await;
                         }
                     }
@@ -515,6 +583,7 @@ impl Reconciler {
             let wasDelivered = before.iter().any(|old| old.packageNo == package.packageNo && old.state == AnnouncementState::Delivered);
             if !wasDelivered {
                 let label = packageLabel(deliveryId, package.packageNo, packageCount);
+                self.noteResult(&label, "delivered");
                 self.logEvent(
                     LogEventType::PackageDelivered,
                     format!("Package {} delivered ({})", label, origin.itemDescription),
@@ -576,6 +645,7 @@ impl Reconciler {
         let spec = match ruleSpecForWindow(&label, namePrefix, &package.window, &self.ruleCreation, now) {
             Ok(spec) => spec,
             Err(e) => {
+                self.noteResult(&label, &format!("no rule, {}", e));
                 self.logEvent(
                     LogEventType::DeliveryNotUsable,
                     format!("Package {}: {} ({})", label, e, package.window),
@@ -591,6 +661,7 @@ impl Reconciler {
             Ok(ruleId) => {
                 package.ruleId = Some(ruleId);
                 info!("Package {}: created doorbell rule {} for {}", label, ruleId, package.window);
+                self.noteResult(&label, &format!("rule created, {}", windowText(&package.window)));
                 self.logEvent(
                     LogEventType::RuleCreated,
                     format!("Rule {} for package {} ({})", ruleId, label, package.window),
@@ -614,6 +685,7 @@ impl Reconciler {
                 // Stored without a rule id; the next mail about the package tries again.
                 package.ruleId = None;
                 error!("Package {}: could not create the doorbell rule: {}", label, e);
+                self.noteResult(&label, "rule not created, doorbell service failed");
                 self.apiFailed(format!("Creating a rule for package {} failed: {}", label, e)).await;
             }
         }
@@ -636,6 +708,7 @@ impl Reconciler {
         let spec = match ruleSpecForWindow(&label, namePrefix, &package.window, &self.ruleCreation, now) {
             Ok(spec) => spec,
             Err(e) => {
+                self.noteResult(&label, &format!("window not updated, {}", e));
                 self.logEvent(
                     LogEventType::DeliveryNotUsable,
                     format!("Package {}: {} ({})", label, e, package.window),
@@ -651,6 +724,7 @@ impl Reconciler {
                     "Package {}: doorbell rule {} moved from {} to {}",
                     label, ruleId, previousWindow, package.window
                 );
+                self.noteResult(&label, &format!("window updated, {}", windowText(&package.window)));
                 self.logEvent(
                     LogEventType::DeliveryWindowChanged,
                     format!("Package {}: {} -> {}", label, previousWindow, package.window),
@@ -678,6 +752,7 @@ impl Reconciler {
             Err(ApiError::NotFound) => {
                 package.ruleId = None;
                 package.state = AnnouncementState::Done;
+                self.noteResult(&label, "rule gone, package done");
                 self.logEvent(
                     LogEventType::RuleGone,
                     format!("Rule {} for package {} no longer exists", ruleId, label),
@@ -688,6 +763,7 @@ impl Reconciler {
                 // The package keeps its old window, so the next mail sees the difference again.
                 package.window = previousWindow.clone();
                 error!("Package {}: could not update the doorbell rule {}: {}", label, ruleId, e);
+                self.noteResult(&label, "window not updated, doorbell service failed");
                 self.apiFailed(format!("Updating rule {} for package {} failed: {}", ruleId, label, e)).await;
             }
         }
@@ -841,7 +917,7 @@ mod tests {
             namePrefix: Some("Amazon".to_string()),
             receiver: Some("Patrick - Musterstadt".to_string()),
             deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
-            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateToday: vec!["Zustellung heute {Time} - {Time}".to_string()],
             deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
             deliveryDateFuture: vec!["Ankunft {Weekday}".to_string(), "Zustellung: {Weekday}".to_string()],
             deliveredMarker: Some(r"\bzugestellt\b".to_string()),
@@ -859,8 +935,8 @@ mod tests {
     }
 
     /// Crawls one mail and hands its blocks to the reconciler, as the poll service does. Returns
-    /// whether the doorbell took every change.
-    async fn processMail(reconciler: &Reconciler, crawler: &RegexCrawler, plainText: &str, sentAt: DateTime<Local>) -> bool {
+    /// whether the doorbell took every change, and what the mail came to.
+    async fn processMail(reconciler: &Reconciler, crawler: &RegexCrawler, plainText: &str, sentAt: DateTime<Local>) -> ItemOutcome {
         let item = CrawlItem {
             itemId: "<test@amazon.de>".to_string(),
             sequence: None,
@@ -909,16 +985,16 @@ mod tests {
         // Nothing listens on port 1: every rule fails, the packages are stored without one.
         let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
         let unreachable = reconcilerFor("http://127.0.0.1:1".to_string(), store.clone());
-        assert!(!processMail(&unreachable, &crawler, order, localTime(11, 23, 8, 55)).await);
+        assert!(!processMail(&unreachable, &crawler, order, localTime(11, 23, 8, 55)).await.settled);
         assert_eq!(store.get(ORDER, 1).unwrap().ruleId, None);
 
         // The same mail read again with the doorbell back: the rules are created, the mail is settled.
         let (url, doorbell) = startFakeDoorbell().await;
         let reachable = reconcilerFor(url, store.clone());
-        assert!(processMail(&reachable, &crawler, order, localTime(11, 23, 8, 55)).await);
+        assert!(processMail(&reachable, &crawler, order, localTime(11, 23, 8, 55)).await.settled);
         assert_eq!(rulesOf(&doorbell).len(), 4);
         // Nothing to do at all is settled as well.
-        assert!(processMail(&reachable, &crawler, order, localTime(11, 23, 8, 55)).await);
+        assert!(processMail(&reachable, &crawler, order, localTime(11, 23, 8, 55)).await.settled);
     }
 
     #[tokio::test]
@@ -974,5 +1050,34 @@ mod tests {
         processMail(&reconciler, &crawler, inDelivery, localTime(11, 26, 11, 21)).await;
         processMail(&reconciler, &crawler, delivered, localTime(11, 26, 17, 26)).await;
         assert_eq!(rulesOf(&doorbell), before);
+    }
+
+    #[tokio::test]
+    async fn everyMailSaysWhatItCameTo() {
+        let (url, _doorbell) = startFakeDoorbell().await;
+        let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
+        let reconciler = reconcilerFor(url, store.clone());
+        let crawler = amazonCrawler();
+        let order = "302-5555555-5555555";
+        let inDelivery = include_str!("../crawlers/testdata/amazon-in-delivery-hours-2026-12-21.txt");
+
+        // "Zustellung heute 12h - 16h", the package not known yet.
+        let first = processMail(&reconciler, &crawler, inDelivery, localTime(12, 21, 11, 4)).await;
+        assert!(first.settled);
+        assert_eq!(first.results, vec![format!("{}: rule created, 2026-12-21 10:00-18:00", order)]);
+
+        // A later mail of the day narrows the window.
+        let later = inDelivery.replace("Zustellung heute 12h - 16h", "Zustellung heute 14:00 - 15:00");
+        let moved = processMail(&reconciler, &crawler, &later, localTime(12, 21, 13, 0)).await;
+        assert_eq!(moved.results, vec![format!("{}: window updated, 2026-12-21 12:00-17:00", order)]);
+
+        // Read again: nothing to do.
+        let again = processMail(&reconciler, &crawler, &later, localTime(12, 21, 13, 0)).await;
+        assert_eq!(again.results, vec![format!("{}: unchanged", order)]);
+
+        // An announcement the crawler cannot read.
+        let unreadable = inDelivery.replace("Zustellung heute 12h - 16h", "Zustellung bald");
+        let unknown = processMail(&reconciler, &crawler, &unreadable, localTime(12, 21, 13, 30)).await;
+        assert_eq!(unknown.results, vec![format!("{}: no delivery window found", order)]);
     }
 }

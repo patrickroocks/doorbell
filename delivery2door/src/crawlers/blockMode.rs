@@ -17,7 +17,7 @@ use tracing::debug;
 /// Bestellnr.                      <- delivery id, where the block is cut
 /// 302-4444444-4444444
 /// https://www.amazon.de/...
-/// * Wandbehang Galaxie            <- products, up to the next delivery id
+/// * product 11                    <- products, up to the next delivery id
 ///   Menge: 1
 /// ```
 pub struct BlockPatterns {

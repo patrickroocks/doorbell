@@ -60,6 +60,7 @@
                 <th>UID</th>
                 <th>Item</th>
                 <th>Delivery ids</th>
+                <th>Processing result</th>
             </tr>
         </thead>
         <tbody>
@@ -69,11 +70,12 @@
                 <td>{{ row.sequence }}</td>
                 <td>{{ row.description }}</td>
                 <td>{% if row.delivery_ids.is_empty() %}–{% else %}{{ row.delivery_ids }}{% endif %}</td>
+                <td>{% if row.result.is_empty() %}–{% else %}{{ row.result }}{% endif %}</td>
             </tr>
             {% endfor %}
             {% if processed.is_empty() %}
             <tr>
-                <td colspan="4">Nothing has been looked at yet.</td>
+                <td colspan="5">Nothing has been looked at yet.</td>
             </tr>
             {% endif %}
         </tbody>

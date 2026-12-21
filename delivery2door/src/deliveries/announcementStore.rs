@@ -615,7 +615,7 @@ mod tests {
     }
 
     fn packageEnding(deliveryId: &str, packageNo: u32, day: u32) -> DeliveryAnnouncement {
-        let mut p = package(deliveryId, packageNo, None, &["Kissen"]);
+        let mut p = package(deliveryId, packageNo, None, &["product A"]);
         p.window = DeliveryWindow {
             from: localTime(day, 8),
             to: localTime(day, 20),
@@ -679,8 +679,8 @@ mod tests {
         let path = tempDb("packages");
         let store = AnnouncementStore::withConnection(Connection::open(&path).unwrap());
         store.save(&[
-            package("302-4444444-4444444", 1, Some(40), &["Lichterkette", "Wandbehang"]),
-            package("302-4444444-4444444", 2, None, &["Heißklebesticks"]),
+            package("302-4444444-4444444", 1, Some(40), &["product 10", "product 11"]),
+            package("302-4444444-4444444", 2, None, &["product 12"]),
             package("123456789012", 1, Some(32), &[]),
         ]);
 
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(packages.len(), 2);
         assert_eq!(packages[0], store.get("302-4444444-4444444", 1).unwrap());
         assert_eq!(packages[1].ruleId, None);
-        assert_eq!(packages[1].products[0].title, "Heißklebesticks");
+        assert_eq!(packages[1].products[0].title, "product 12");
         assert!(reloaded.get("123456789012", 1).unwrap().products.is_empty());
         let _ = std::fs::remove_file(&path);
     }
@@ -701,13 +701,13 @@ mod tests {
             "302-1111111-1111111",
             2,
             Some(41),
-            &["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"],
+            &["product 2", "product 3", "product 4", "product 5"],
         ));
         store.upsert(&package(
             "302-1111111-1111111",
             2,
             Some(41),
-            &["Wandteppich", "Kleinteilboxen", "Etikettendrucker"],
+            &["product 2", "product 3", "product 4"],
         ));
         let products = &store.get("302-1111111-1111111", 2).unwrap().products;
         assert_eq!(products.len(), 3);
@@ -716,7 +716,7 @@ mod tests {
     #[test]
     fn finalStatesAreNotLeft() {
         let store = AnnouncementStore::withConnection(Connection::open_in_memory().unwrap());
-        store.upsert(&package("302-1111111-1111111", 1, Some(41), &["Nagellack"]));
+        store.upsert(&package("302-1111111-1111111", 1, Some(41), &["product 1"]));
         store.setState("302-1111111-1111111", 1, AnnouncementState::Delivered, localTime(8, 9));
         store.setState("302-1111111-1111111", 1, AnnouncementState::Expired, localTime(8, 21));
         assert_eq!(store.get("302-1111111-1111111", 1).unwrap().state, AnnouncementState::Delivered);
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(old.ruleId, Some(32));
         assert_eq!(old.state, AnnouncementState::Done);
         // ... and packages without a rule can be stored.
-        store.upsert(&package("302-3333333-3333333", 1, None, &["Spannbettlaken"]));
+        store.upsert(&package("302-3333333-3333333", 1, None, &["product 9"]));
         let reloaded = AnnouncementStore::withConnection(Connection::open(&path).unwrap());
         assert_eq!(reloaded.get("302-3333333-3333333", 1).unwrap().ruleId, None);
         let _ = std::fs::remove_file(&path);

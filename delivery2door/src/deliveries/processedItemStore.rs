@@ -14,6 +14,7 @@ const SEQUENCE_COL: &str = "sequence";
 const DESCRIPTION_COL: &str = "description";
 const PROCESSED_AT_COL: &str = "processedAt";
 const DELIVERY_IDS_COL: &str = "deliveryIds";
+const RESULT_COL: &str = "result";
 
 const STATE_TABLE: &str = "sourceState";
 const GENERATION_COL: &str = "generation";
@@ -47,6 +48,9 @@ pub struct ProcessedItem {
     pub description: String,
     pub processedAt: DateTime<Local>,
     pub deliveryIds: Vec<String>,
+    /// What processing the item came to, e.g. "302-1111111-1111111 (2): window updated, ..." or
+    /// "nothing found". Empty for items processed before the column existed.
+    pub result: String,
 }
 
 /// What `forgetRecentAfterNewBuild` made the sources read again.
@@ -127,7 +131,8 @@ impl ProcessedItemStore {
                  {SEQUENCE_COL}     INTEGER,
                  {DESCRIPTION_COL}  TEXT NOT NULL,
                  {PROCESSED_AT_COL} INTEGER NOT NULL,
-                 {DELIVERY_IDS_COL} TEXT NOT NULL
+                 {DELIVERY_IDS_COL} TEXT NOT NULL,
+                 {RESULT_COL}       TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_{ITEMS_TABLE}_{PROCESSED_AT_COL}
                  ON {ITEMS_TABLE}({PROCESSED_AT_COL});
@@ -145,6 +150,22 @@ impl ProcessedItemStore {
             error!("Failed to initialize the delivery schema: {}", e);
             std::process::exit(1);
         });
+        Self::addResultColumn(connection);
+    }
+
+    /// A table of an older build lacks the processing result. Its items keep an empty one.
+    fn addResultColumn(connection: &Connection) {
+        let hasResult = format!("SELECT COUNT(*) FROM pragma_table_info('{ITEMS_TABLE}') WHERE name = '{RESULT_COL}'");
+        let count: i64 = connection.query_row(&hasResult, [], |row| row.get(0)).unwrap_or(0);
+        if count > 0 {
+            return;
+        }
+        let alter = format!("ALTER TABLE {ITEMS_TABLE} ADD COLUMN {RESULT_COL} TEXT NOT NULL DEFAULT ''");
+        connection.execute_batch(&alter).unwrap_or_else(|e| {
+            error!("Failed to add the column {} to {}: {}", RESULT_COL, ITEMS_TABLE, e);
+            std::process::exit(1);
+        });
+        info!("Added the column {} to {}", RESULT_COL, ITEMS_TABLE);
     }
 
     // --------------------------- Reads (in-memory) ---------------------------
@@ -166,7 +187,7 @@ impl ProcessedItemStore {
     /// needed by the UI.
     pub fn allItems(&self) -> Vec<ProcessedItem> {
         let sql = format!(
-            "SELECT {ITEM_ID_COL}, {SOURCE_COL}, {SEQUENCE_COL}, {DESCRIPTION_COL}, {PROCESSED_AT_COL}, {DELIVERY_IDS_COL} \
+            "SELECT {ITEM_ID_COL}, {SOURCE_COL}, {SEQUENCE_COL}, {DESCRIPTION_COL}, {PROCESSED_AT_COL}, {DELIVERY_IDS_COL}, {RESULT_COL} \
              FROM {ITEMS_TABLE} ORDER BY {PROCESSED_AT_COL} DESC, {SEQUENCE_COL} DESC"
         );
         let inner = self.inner.lock().unwrap();
@@ -187,6 +208,7 @@ impl ProcessedItemStore {
                 description: row.get(3)?,
                 processedAt: Utc.timestamp_opt(processedAt, 0).single().unwrap_or_else(Utc::now).with_timezone(&Local),
                 deliveryIds: splitDeliveryIds(&deliveryIds),
+                result: row.get(6)?,
             })
         });
         match rows {
@@ -215,8 +237,8 @@ impl ProcessedItemStore {
     pub fn recordProcessed(&self, item: &ProcessedItem) {
         let sql = format!(
             "INSERT OR REPLACE INTO {ITEMS_TABLE} \
-             ({ITEM_ID_COL}, {SOURCE_COL}, {SEQUENCE_COL}, {DESCRIPTION_COL}, {PROCESSED_AT_COL}, {DELIVERY_IDS_COL}) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+             ({ITEM_ID_COL}, {SOURCE_COL}, {SEQUENCE_COL}, {DESCRIPTION_COL}, {PROCESSED_AT_COL}, {DELIVERY_IDS_COL}, {RESULT_COL}) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
         );
         let mut inner = self.inner.lock().unwrap();
         let result = inner.connection.execute(
@@ -228,6 +250,7 @@ impl ProcessedItemStore {
                 item.description,
                 item.processedAt.timestamp(),
                 item.deliveryIds.join(DELIVERY_ID_SEPARATOR),
+                item.result,
             ],
         );
         match result {
@@ -457,6 +480,7 @@ mod tests {
                 description: String::new(),
                 processedAt: *processedAt,
                 deliveryIds: Vec::new(),
+                result: String::new(),
             });
             let position = SourcePosition {
                 generation: 1,
@@ -521,9 +545,36 @@ mod tests {
             description: String::new(),
             processedAt: localTime(7, 9),
             deliveryIds: Vec::new(),
+            result: String::new(),
         });
         let recrawl = store.forgetRecentAfterNewBuild("build 1", localTime(7, 0)).expect("has to re-crawl");
         assert_eq!(recrawl.previousBuild, None);
         assert!(!store.isKnown("<today@a>"));
+    }
+
+    #[test]
+    fn olderTableGetsTheResultColumn() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE processedItems (
+                     itemId TEXT PRIMARY KEY, sourceName TEXT NOT NULL, sequence INTEGER,
+                     description TEXT NOT NULL, processedAt INTEGER NOT NULL, deliveryIds TEXT NOT NULL);
+                 INSERT INTO processedItems VALUES ('<old@example.de>', 'mail', 1, 'old mail', 0, '');",
+            )
+            .unwrap();
+        let store = ProcessedItemStore::withConnection(connection);
+        assert!(store.isKnown("<old@example.de>"));
+        store.recordProcessed(&ProcessedItem {
+            itemId: "<new@example.de>".to_string(),
+            sourceName: "mail".to_string(),
+            sequence: Some(2),
+            description: "new mail".to_string(),
+            processedAt: Local::now(),
+            deliveryIds: Vec::new(),
+            result: "nothing found".to_string(),
+        });
+        let results: Vec<String> = store.allItems().into_iter().map(|item| item.result).collect();
+        assert_eq!(results, vec!["nothing found".to_string(), String::new()]);
     }
 }

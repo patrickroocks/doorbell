@@ -46,7 +46,7 @@ Bestellnr.
 Bestellung ansehen oder ändern
 https://www.amazon.de/your-orders/order-details
 
-* Spannbettlaken 180 x 200 cm, orange
+* product 9
   Menge: 1
   14.99 EUR
 
@@ -74,11 +74,11 @@ Bestellnr.
 Bestellung ansehen oder ändern
 https://www.amazon.de/your-orders/order-details
 
-* Lichterkette Mikrodraht, 6 Stück
+* product 10
   Menge: 1
   5.9 EUR
 
-* Wandbehang Galaxie
+* product 11
   Menge: 1
   16.95 EUR
 
@@ -99,7 +99,7 @@ Bestellnr.
 Bestellung ansehen oder ändern
 https://www.amazon.de/your-orders/order-details
 
-* Heißklebesticks 11 mm, 50 Stück
+* product 12
   Menge: 1
   10.7 EUR
 
@@ -120,51 +120,51 @@ Bestellnr.
 Bestellung ansehen oder ändern
 https://www.amazon.de/your-orders/order-details
 
-* Federklemmen 4er-Set
+* product 13
   Menge: 1
   12.9 EUR
 
-* Lagerboxen 20 l mit Deckel, 4 Stück
+* product 14
   Menge: 1
   33.9 EUR
 
-* Kopfkissen 2er-Set, 40 x 40 cm
+* product 15
   Menge: 1
   12.79 EUR
 
-* Lichterkette Stern, warmweiß
+* product 16
   Menge: 1
   5.15 EUR
 
-* Nagellack-Trockentropfen, 8 ml
+* product 17
   Menge: 1
   1.95 EUR
 
-* Holzkugeln 35 mm, 20 Stück
+* product 18
   Menge: 1
   10.88 EUR
 
-* Halstabletten, 2 x 20 Stück
+* product 19
   Menge: 1
   20.22 EUR
 
-* Lagerboxen 12,5 l mit Deckel, 4 Stück
+* product 20
   Menge: 1
   24.6 EUR
 
-* Nahttrenner-Set, 4 Stück
+* product 21
   Menge: 1
   4.58 EUR
 
-* Dosierflaschen, 12 Stück
+* product 22
   Menge: 1
   8.99 EUR
 
-* Klettbänder, 10 Stück
+* product 23
   Menge: 1
   8.29 EUR
 
-* Stabfeuerzeug USB
+* product 24
   Menge: 1
   11.99 EUR
 

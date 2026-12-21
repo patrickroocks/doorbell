@@ -250,7 +250,7 @@ mod tests {
         let cfg = CrawlerConfig {
             namePrefix: Some("Amazon".to_string()),
             deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
-            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateToday: vec!["Zustellung heute {Time} - {Time}".to_string()],
             deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
             ..CrawlerConfig::default()
         };
@@ -338,6 +338,7 @@ mod tests {
     const IN_DELIVERY_2026_11_26: &str = include_str!("testdata/amazon-in-delivery-2026-11-26.txt");
     const DELIVERED_2026_11_26: &str = include_str!("testdata/amazon-delivered-2026-11-26.txt");
     const ORDER_2026_12_07: &str = include_str!("testdata/amazon-order-confirmation-2026-12-07.txt");
+    const IN_DELIVERY_HOURS_2026_12_21: &str = include_str!("testdata/amazon-in-delivery-hours-2026-12-21.txt");
 
     /// The "amazon-mail" entry of the config, in block mode.
     fn amazonBlockCrawler() -> RegexCrawler {
@@ -345,7 +346,7 @@ mod tests {
             namePrefix: Some("Amazon".to_string()),
             receiver: Some("Patrick - Musterstadt".to_string()),
             deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
-            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateToday: vec!["Zustellung heute {Time} - {Time}".to_string()],
             deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
             deliveryDateFuture: vec!["Ankunft {Weekday}".to_string(), "Zustellung: {Weekday}".to_string()],
             deliveredMarker: Some(r"\bzugestellt\b".to_string()),
@@ -366,8 +367,7 @@ mod tests {
     }
 
     fn titlesOf(announcement: &DeliveryAnnouncement) -> Vec<&str> {
-        // The start of each title is enough to tell them apart.
-        announcement.products.iter().map(|product| product.title.split_whitespace().next().unwrap_or("")).collect()
+        announcement.products.iter().map(|product| product.title.as_str()).collect()
     }
 
     fn fullDay(year: i32, month: u32, day: u32) -> Option<DeliveryWindow> {
@@ -395,13 +395,10 @@ mod tests {
         assert_eq!(blocks[1].window, fullDay(2026, 11, 27));
         assert_eq!(blocks[2].window, fullDay(2026, 11, 25));
         assert_eq!(blocks[3].window, fullDay(2026, 11, 27));
-        assert_eq!(titlesOf(&blocks[0]), vec!["Nagellack"]);
-        assert_eq!(
-            titlesOf(&blocks[1]),
-            vec!["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"]
-        );
-        assert_eq!(titlesOf(&blocks[2]), vec!["Regenponcho", "Permanentmarker"]);
-        assert_eq!(titlesOf(&blocks[3]), vec!["Lagerboxen"]);
+        assert_eq!(titlesOf(&blocks[0]), vec!["product 1"]);
+        assert_eq!(titlesOf(&blocks[1]), vec!["product 2", "product 3", "product 4", "product 5"]);
+        assert_eq!(titlesOf(&blocks[2]), vec!["product 6", "product 7"]);
+        assert_eq!(titlesOf(&blocks[3]), vec!["product 8"]);
         // The "Zugestellt" step of the progress bar at the top is not a delivery.
         assert!(blocks.iter().all(|block| !block.delivered));
         assert!(blocks.iter().all(|block| block.products.iter().all(|product| product.quantity == 1)));
@@ -416,7 +413,7 @@ mod tests {
         assert!(blocks[1..].iter().all(|block| block.deliveryId == "302-4444444-4444444"));
         assert_eq!(blocks[1].window, fullDay(2026, 12, 9));
         assert_eq!(blocks[2].window, fullDay(2026, 12, 10));
-        assert_eq!(titlesOf(&blocks[2]), vec!["Heißklebesticks"]);
+        assert_eq!(titlesOf(&blocks[2]), vec!["product 12"]);
         assert_eq!(blocks[3].window, fullDay(2026, 12, 9));
         assert_eq!(blocks[3].products.len(), 12);
     }
@@ -428,7 +425,25 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].window, fullDay(2026, 11, 26));
         assert!(!blocks[0].delivered);
-        assert_eq!(titlesOf(&blocks[0]), vec!["Etikettendrucker", "Kleinteilboxen", "Wandteppich"]);
+        assert_eq!(titlesOf(&blocks[0]), vec!["product 4", "product 3", "product 2"]);
+    }
+
+    #[test]
+    fn inDeliveryMailWithFullHoursYieldsTheWindowWithTolerance() {
+        // "Zustellung heute 12h - 16h": full hours, no minutes. Sent 2026-12-21 11:04.
+        let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(IN_DELIVERY_HOURS_2026_12_21, localTime(2026, 12, 21, 11, 4)));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].deliveryId, "302-5555555-5555555");
+        assert_eq!(
+            blocks[0].window,
+            Some(DeliveryWindow {
+                from: localTime(2026, 12, 21, 10, 0),
+                to: localTime(2026, 12, 21, 18, 0),
+            })
+        );
+        assert!(!blocks[0].delivered);
+        assert_eq!(titlesOf(&blocks[0]), vec!["product 25", "product 26", "product 27"]);
+        assert_eq!(blocks[0].products[2].quantity, 2);
     }
 
     #[test]
@@ -437,7 +452,7 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].delivered);
         assert_eq!(blocks[0].window, None);
-        assert_eq!(titlesOf(&blocks[0]), vec!["Etikettendrucker", "Kleinteilboxen", "Wandteppich"]);
+        assert_eq!(titlesOf(&blocks[0]), vec!["product 4", "product 3", "product 2"]);
     }
 
     #[test]
@@ -446,10 +461,7 @@ mod tests {
         let mixed = ORDER_2026_11_23.replacen("Patrick \u{2013} Musterstadt", "Erika \u{2013} Beispielort", 1);
         let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(&mixed, localTime(2026, 11, 23, 8, 55)));
         assert_eq!(blocks.len(), 3);
-        assert_eq!(
-            titlesOf(&blocks[0]),
-            vec!["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"]
-        );
+        assert_eq!(titlesOf(&blocks[0]), vec!["product 2", "product 3", "product 4", "product 5"]);
 
         let foreign = IN_DELIVERY_2026_11_26.replace("Patrick \u{2013} Musterstadt", "Erika \u{2013} Beispielort");
         assert!(amazonBlockCrawler().findAnnouncements(&plainMail(&foreign, localTime(2026, 11, 26, 11, 21))).is_empty());
@@ -475,10 +487,10 @@ mod tests {
     #[test]
     fn quantitiesAreReadAndRepeatedTitlesAdded() {
         let text = "Ankunft morgen\nPatrick \u{2013} Musterstadt\nBestellnr.\n305-0000000-0000001\n\
-                    * Kissen\n  Menge: 2\n  9.99 EUR\n* Lampe\n  Menge: 1\n* Kissen\n  Menge: 1\n";
+                    * product A\n  Menge: 2\n  9.99 EUR\n* product B\n  Menge: 1\n* product A\n  Menge: 1\n";
         let blocks = amazonBlockCrawler().findAnnouncements(&plainMail(text, localTime(2026, 11, 23, 8, 55)));
         let products: Vec<(&str, u32)> = blocks[0].products.iter().map(|p| (p.title.as_str(), p.quantity)).collect();
-        assert_eq!(products, vec![("Kissen", 3), ("Lampe", 1)]);
+        assert_eq!(products, vec![("product A", 3), ("product B", 1)]);
     }
 
     #[test]
@@ -496,7 +508,7 @@ mod tests {
             namePrefix: Some("Amazon".to_string()),
             receiver: Some("Patrick - Musterstadt".to_string()),
             deliveryIdentifier: r"Bestellnr\.(?:\s|<[^>]*>|\p{Cf})*([0-9]{3}-[0-9]{7}-[0-9]{7})".to_string(),
-            deliveryDateToday: vec!["Zustellung heute {HH:MM} - {HH:MM}".to_string()],
+            deliveryDateToday: vec!["Zustellung heute {Time} - {Time}".to_string()],
             deliveryDateRelativeDay: vec!["Ankunft {RelativeDay}".to_string()],
             deliveryDateFuture: vec!["Ankunft {Weekday}".to_string(), "Zustellung: {Weekday}".to_string()],
             deliveredMarker: Some(r"\bzugestellt\b".to_string()),
@@ -525,20 +537,20 @@ mod tests {
         assert!(trashes(
             &crawler,
             IN_DELIVERY_2026_11_26,
-            "In Zustellung: \u{201e}Wandteppich...\u{201c}",
+            "In Zustellung: \u{201e}product 2...\u{201c}",
             inDelivery
         ));
         assert!(trashes(
             &crawler,
             DELIVERED_2026_11_26,
-            "Zugestellt: \u{201e}Wandteppich...\u{201c}",
+            "Zugestellt: \u{201e}product 2...\u{201c}",
             inDelivery
         ));
         // The whitelist: the order confirmation is kept.
         assert!(!trashes(
             &crawler,
             ORDER_2026_11_23,
-            "Bestellt: \u{201e}Wandteppich...\u{201c} und 4 weitere Artikel",
+            "Bestellt: \u{201e}product 2...\u{201c} und 4 weitere Artikel",
             order
         ));
         // Without a match in the subject it would go as well - it was understood completely.
@@ -550,11 +562,11 @@ mod tests {
         let crawler = trashingCrawler(true);
         // A block for this receiver without a window and without a delivery report: a cancellation,
         // a return, something new - nothing that may vanish unread.
-        let cancelled = "Storniert\nPatrick \u{2013} Musterstadt\nBestellnr.\n305-0000000-0000001\n* Kissen\n  Menge: 1\n";
+        let cancelled = "Storniert\nPatrick \u{2013} Musterstadt\nBestellnr.\n305-0000000-0000001\n* product A\n  Menge: 1\n";
         assert!(!trashes(
             &crawler,
             cancelled,
-            "Storniert: \u{201e}Kissen\u{201c}",
+            "Storniert: \u{201e}product A\u{201c}",
             localTime(2026, 11, 23, 8, 55)
         ));
         // Nothing for this receiver: not this crawler's mail at all.

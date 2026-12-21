@@ -505,23 +505,19 @@ mod tests {
         // Order confirmation, Monday 23 Nov: Sa / Fr / Mi.
         let confirmed = localTime(11, 23, 8);
         assert_eq!(
-            order.announce(&["Nagellack"], fullDay(11, 28), confirmed),
+            order.announce(&["product 1"], fullDay(11, 28), confirmed),
             vec![RuleAction::Create { packageNo: 1 }]
         );
         // The second package makes the first one "(1)".
         assert_eq!(
-            order.announce(
-                &["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"],
-                fullDay(11, 27),
-                confirmed
-            ),
+            order.announce(&["product 2", "product 3", "product 4", "product 5"], fullDay(11, 27), confirmed),
             vec![
                 RuleAction::Create { packageNo: 2 },
                 RuleAction::Rename { packageNo: 1, ruleId: 100 }
             ]
         );
         assert_eq!(
-            order.announce(&["Regenponcho", "Permanentmarker"], fullDay(11, 25), confirmed),
+            order.announce(&["product 6", "product 7"], fullDay(11, 25), confirmed),
             vec![RuleAction::Create { packageNo: 3 }]
         );
         assert_eq!(packageLabel(ORDER, 2, order.packages.len()), "302-1111111-1111111 (2)");
@@ -531,7 +527,7 @@ mod tests {
 
         // "In Zustellung", Thursday 26 Nov: three of the four Friday products come today.
         let inDelivery = localTime(11, 26, 11);
-        let actions = order.announce(&["Etikettendrucker", "Kleinteilboxen", "Wandteppich"], fullDay(11, 26), inDelivery);
+        let actions = order.announce(&["product 4", "product 3", "product 2"], fullDay(11, 26), inDelivery);
         assert_eq!(
             actions,
             vec![
@@ -544,13 +540,13 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(order.titles(2), vec!["Etikettendrucker", "Kleinteilboxen", "Wandteppich"]);
-        // Gießkanne is on its way separately and keeps Friday.
-        assert_eq!(order.titles(4), vec!["Gießkanne"]);
+        assert_eq!(order.titles(2), vec!["product 4", "product 3", "product 2"]);
+        // product 5 is on its way separately and keeps Friday.
+        assert_eq!(order.titles(4), vec!["product 5"]);
         assert_eq!(order.package(4).window, fullDay(11, 27));
 
         // "Zugestellt", Thursday afternoon: package 2 is complete, its rule goes.
-        let actions = order.deliver(&["Etikettendrucker", "Kleinteilboxen", "Wandteppich"], localTime(11, 26, 17));
+        let actions = order.deliver(&["product 4", "product 3", "product 2"], localTime(11, 26, 17));
         assert_eq!(
             actions,
             vec![RuleAction::Delete {
@@ -560,21 +556,17 @@ mod tests {
             }]
         );
         assert_eq!(order.package(2).state, AnnouncementState::Delivered);
-        // Still waiting: Saturday (1) and Gießkanne (4); Wednesday (3) has expired.
+        // Still waiting: Saturday (1) and product 5 (4); Wednesday (3) has expired.
         assert_eq!(order.activeRules(), 2);
     }
 
     #[test]
     fn partialDeliveryKeepsTheRule() {
         let mut order = Order::new();
-        order.announce(
-            &["Etikettendrucker", "Kleinteilboxen", "Wandteppich"],
-            fullDay(11, 26),
-            localTime(11, 26, 11),
-        );
-        assert!(order.deliver(&["Etikettendrucker", "Kleinteilboxen"], localTime(11, 26, 15)).is_empty());
+        order.announce(&["product 4", "product 3", "product 2"], fullDay(11, 26), localTime(11, 26, 11));
+        assert!(order.deliver(&["product 4", "product 3"], localTime(11, 26, 15)).is_empty());
         assert_eq!(order.package(1).state, AnnouncementState::Active);
-        assert_eq!(order.deliver(&["Wandteppich"], localTime(11, 26, 17)).len(), 1);
+        assert_eq!(order.deliver(&["product 2"], localTime(11, 26, 17)).len(), 1);
         assert_eq!(order.package(1).state, AnnouncementState::Delivered);
     }
 
@@ -582,25 +574,25 @@ mod tests {
     fn productsMovingAwayCloseTheirPackage() {
         let mut order = Order::new();
         let confirmed = localTime(11, 23, 8);
-        order.announce(&["Nagellack"], fullDay(11, 28), confirmed);
-        order.announce(&["Regenponcho"], fullDay(11, 27), confirmed);
+        order.announce(&["product 1"], fullDay(11, 28), confirmed);
+        order.announce(&["product 6"], fullDay(11, 27), confirmed);
         // Both come together after all.
-        let actions = order.announce(&["Nagellack", "Regenponcho"], fullDay(11, 26), localTime(11, 26, 9));
+        let actions = order.announce(&["product 1", "product 6"], fullDay(11, 26), localTime(11, 26, 9));
         assert!(actions.contains(&RuleAction::Delete {
             packageNo: 2,
             ruleId: 101,
             delivered: false
         }));
         assert_eq!(order.package(2).state, AnnouncementState::Done);
-        assert_eq!(order.titles(1), vec!["Nagellack", "Regenponcho"]);
+        assert_eq!(order.titles(1), vec!["product 1", "product 6"]);
     }
 
     #[test]
     fn latePackageIsRevivedByANewWindow() {
         let mut order = Order::new();
-        order.announce(&["Regenponcho"], fullDay(11, 25), localTime(11, 23, 8));
+        order.announce(&["product 6"], fullDay(11, 25), localTime(11, 23, 8));
         order.expirePassed(localTime(11, 25, 21));
-        let actions = order.announce(&["Regenponcho"], fullDay(11, 27), localTime(11, 26, 18));
+        let actions = order.announce(&["product 6"], fullDay(11, 27), localTime(11, 26, 18));
         assert_eq!(
             actions,
             vec![RuleAction::Move {
@@ -617,47 +609,31 @@ mod tests {
     fn olderMailReadAgainChangesNothing() {
         let mut order = Order::new();
         let confirmed = localTime(11, 23, 8);
-        order.announce(
-            &["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"],
-            fullDay(11, 27),
-            confirmed,
-        );
-        order.announce(
-            &["Etikettendrucker", "Kleinteilboxen", "Wandteppich"],
-            fullDay(11, 26),
-            localTime(11, 26, 11),
-        );
+        order.announce(&["product 2", "product 3", "product 4", "product 5"], fullDay(11, 27), confirmed);
+        order.announce(&["product 4", "product 3", "product 2"], fullDay(11, 26), localTime(11, 26, 11));
         // The order confirmation is read again, e.g. after a re-scan: the newer split stands.
-        assert!(
-            order
-                .announce(
-                    &["Wandteppich", "Kleinteilboxen", "Etikettendrucker", "Gießkanne"],
-                    fullDay(11, 27),
-                    confirmed
-                )
-                .is_empty()
-        );
-        assert_eq!(order.titles(1), vec!["Etikettendrucker", "Kleinteilboxen", "Wandteppich"]);
+        assert!(order.announce(&["product 2", "product 3", "product 4", "product 5"], fullDay(11, 27), confirmed).is_empty());
+        assert_eq!(order.titles(1), vec!["product 4", "product 3", "product 2"]);
         assert_eq!(order.package(1).window, fullDay(11, 26));
     }
 
     #[test]
     fn deliveredProductsAreNeverAnnouncedAgain() {
         let mut order = Order::new();
-        order.announce(&["Etikettendrucker"], fullDay(11, 26), localTime(11, 26, 11));
-        order.deliver(&["Etikettendrucker"], localTime(11, 26, 17));
+        order.announce(&["product 4"], fullDay(11, 26), localTime(11, 26, 11));
+        order.deliver(&["product 4"], localTime(11, 26, 17));
         // The "In Zustellung" mail of the same day read again.
-        assert!(order.announce(&["Etikettendrucker"], fullDay(11, 26), localTime(11, 26, 11)).is_empty());
+        assert!(order.announce(&["product 4"], fullDay(11, 26), localTime(11, 26, 11)).is_empty());
         assert_eq!(order.packages.len(), 1);
     }
 
     #[test]
     fn deliveryBeforeAnnouncementIsRemembered() {
         let mut order = Order::new();
-        assert!(order.deliver(&["Etikettendrucker"], localTime(11, 26, 17)).is_empty());
+        assert!(order.deliver(&["product 4"], localTime(11, 26, 17)).is_empty());
         assert_eq!(order.package(1).state, AnnouncementState::Delivered);
         // The announcement comes later (an older mail read after it): no rule.
-        assert!(order.announce(&["Etikettendrucker"], fullDay(11, 27), localTime(11, 23, 8)).is_empty());
+        assert!(order.announce(&["product 4"], fullDay(11, 27), localTime(11, 23, 8)).is_empty());
     }
 
     #[test]
@@ -666,7 +642,7 @@ mod tests {
         let plan = planAnnouncement(
             &[],
             ORDER,
-            &products(&["Nagellack"]),
+            &products(&["product 1"]),
             &fullDay(11, 28),
             &origin(),
             localTime(11, 23, 8),
@@ -675,7 +651,7 @@ mod tests {
         // The reconciler could not create the rule: the package is stored without one.
         order.packages = plan.packages;
         assert_eq!(
-            order.announce(&["Nagellack"], fullDay(11, 28), localTime(11, 24, 8)),
+            order.announce(&["product 1"], fullDay(11, 28), localTime(11, 24, 8)),
             vec![RuleAction::Create { packageNo: 1 }]
         );
     }

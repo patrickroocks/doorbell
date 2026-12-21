@@ -1,5 +1,9 @@
 # Changelog
 
+### Delivery2Door version 0.1.4, 2026-12-21
+
+* `{Time}` placeholder for tolerant parsing of delivery windows
+
 ### Client version 0.3.1, 2026-12-19
 
 - Silent mode for the client, shows only a white point in the tray icon instead of ring popups

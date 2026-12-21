@@ -24,13 +24,13 @@ pub struct DeliveryStatus<'a> {
 /// a heading line, separated by an empty line. Empty if there is nothing to show.
 ///
 /// ```text
-/// Amazon 305-6949061-6502718: 1 of 3 articles delivered
+/// Amazon 305-6666666-6666666: 1 of 3 articles delivered
 /// +-----+----------------------------------+-----------------------------------+
 /// | Pkg | Article                          | Status                            |
 /// +-----+----------------------------------+-----------------------------------+
-/// | 1   | OPI INFINITE SHINE Blauer Nag... | delivered                         |
-/// | 2   | rawster Bio Rohkakao Pulver 1... | expected 2026-12-16 14:30-18:30   |
-/// |     | 2x LongBay Herren Warme Memor... | expected 2026-12-16 14:30-18:30   |
+/// | 1   | product 1 with a very long ti... | delivered                         |
+/// | 2   | product 2                        | expected 2026-12-16 14:30-18:30   |
+/// |     | 2x product 3                     | expected 2026-12-16 14:30-18:30   |
 /// +-----+----------------------------------+-----------------------------------+
 /// ```
 ///
@@ -118,7 +118,7 @@ fn statusOf(package: &DeliveryAnnouncement, product: Option<&PackageProduct>, no
 }
 
 /// A window as short as it can be said: the day once if it starts and ends on it.
-fn windowText(window: &DeliveryWindow) -> String {
+pub fn windowText(window: &DeliveryWindow) -> String {
     if window.from.date_naive() == window.to.date_naive() {
         format!("{}-{}", window.from.format("%Y-%m-%d %H:%M"), window.to.format("%H:%M"))
     } else {
@@ -215,7 +215,7 @@ mod tests {
         products: Vec<PackageProduct>,
     ) -> DeliveryAnnouncement {
         DeliveryAnnouncement {
-            deliveryId: "305-6949061-6502718".to_string(),
+            deliveryId: "305-6666666-6666666".to_string(),
             packageNo,
             sourceName: "mail".to_string(),
             crawlerName: "amazon-mail".to_string(),
@@ -241,7 +241,7 @@ mod tests {
                 (at(16, 12, 30), at(16, 20, 30)),
                 None,
                 vec![product(
-                    "OPI INFINITE SHINE Blauer Nagellack \u{2013} Do You Sea What I Sea? (15ml)",
+                    "product 1 with a very long title \u{2013} that has to be cut (15ml)",
                     1,
                     true,
                 )],
@@ -251,14 +251,17 @@ mod tests {
                 AnnouncementState::Active,
                 (at(16, 15, 15), at(16, 21, 0)),
                 Some(32),
-                vec![product("IR RGB Stripe Controller 24 Key", 1, false), product("Kissen", 2, false)],
+                vec![
+                    product("product 2 with a title that fits", 1, false),
+                    product("product 3", 2, false),
+                ],
             ),
             package(
                 3,
                 AnnouncementState::Expired,
                 (at(15, 8, 0), at(15, 21, 0)),
                 Some(33),
-                vec![product("Lampe", 1, false)],
+                vec![product("product 4", 1, false)],
             ),
             // Its products went with package 2: nothing to show.
             package(4, AnnouncementState::Done, (at(17, 8, 0), at(17, 21, 0)), None, Vec::new()),
@@ -268,27 +271,27 @@ mod tests {
                 AnnouncementState::Active,
                 (at(17, 8, 0), at(17, 21, 0)),
                 None,
-                vec![product("Tasse", 1, false)],
+                vec![product("product 5", 1, false)],
             ),
         ];
         let table = renderStatusTables(
             &[DeliveryStatus {
                 carrier: "Amazon",
-                deliveryId: "305-6949061-6502718",
+                deliveryId: "305-6666666-6666666",
                 packages: &packages,
             }],
             at(16, 13, 7),
         );
         let expected = "\
-Amazon 305-6949061-6502718: 1 of 5 articles delivered
+Amazon 305-6666666-6666666: 1 of 5 articles delivered
 +-----+----------------------------------+-----------------------------------+
 | Pkg | Article                          | Status                            |
 +-----+----------------------------------+-----------------------------------+
-| 1   | OPI INFINITE SHINE Blauer Nag... | delivered                         |
-| 2   | IR RGB Stripe Controller 24 Key  | expected 2026-12-16 15:15-21:00   |
-|     | 2x Kissen                        | expected 2026-12-16 15:15-21:00   |
-| 3   | Lampe                            | expired                           |
-| 5   | Tasse                            | expected 2026-12-17 08:00-21:00 * |
+| 1   | product 1 with a very long ti... | delivered                         |
+| 2   | product 2 with a title that fits | expected 2026-12-16 15:15-21:00   |
+|     | 2x product 3                     | expected 2026-12-16 15:15-21:00   |
+| 3   | product 4                        | expired                           |
+| 5   | product 5                        | expected 2026-12-17 08:00-21:00 * |
 +-----+----------------------------------+-----------------------------------+
 * no door rule: the doorbell service could not be reached";
         assert_eq!(table, expected, "\n{}", table);
@@ -378,10 +381,10 @@ DHL 00340434161234567890
 
     #[test]
     fn longTitlesAreCutWithAnEllipsis() {
-        assert_eq!(cut("Weihnachtskarten", 20), "Weihnachtskarten");
+        assert_eq!(cut("product 1 title", 20), "product 1 title");
         // A space before the cut is dropped.
-        assert_eq!(cut("Weihnachtskarten mit Umschlag", 20), "Weihnachtskarten...");
+        assert_eq!(cut("product 1 with a long title", 20), "product 1 with a...");
         // Characters, not bytes: umlauts count once.
-        assert_eq!(cut("Gießkanne für Größe", 19), "Gießkanne für Größe");
+        assert_eq!(cut("Grüße für Größe äöü", 19), "Grüße für Größe äöü");
     }
 }

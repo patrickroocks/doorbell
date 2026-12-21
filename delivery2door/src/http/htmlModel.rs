@@ -109,6 +109,7 @@ struct ProcessedDisplayRow {
     sequence: String,
     description: String,
     delivery_ids: String,
+    result: String,
 }
 
 // One configured source, for the re-scan buttons.
@@ -287,6 +288,7 @@ impl HtmlModel {
                 sequence: item.sequence.map(|s| s.to_string()).unwrap_or_else(|| "–".to_string()),
                 description: item.description,
                 delivery_ids: item.deliveryIds.join(", "),
+                result: item.result,
             })
             .collect();
         let model = DeliveriesModel {
@@ -369,7 +371,7 @@ mod tests {
 
     fn package(state: AnnouncementState, ruleId: Option<i64>) -> DeliveryAnnouncement {
         DeliveryAnnouncement {
-            deliveryId: "305-8710311-8675537".to_string(),
+            deliveryId: "305-7777777-7777777".to_string(),
             packageNo: 1,
             sourceName: "mail".to_string(),
             crawlerName: "amazon-mail".to_string(),

@@ -22,7 +22,7 @@ impl fmt::Display for PatternError {
             PatternError::UnknownPlaceholder(name) => {
                 write!(
                     f,
-                    "unknown placeholder \"{{{}}}\" - known are {{Weekday}}, {{RelativeDay}}, {{DD.MM}} and {{HH:MM}}",
+                    "unknown placeholder \"{{{}}}\" - known are {{Weekday}}, {{RelativeDay}}, {{DD.MM}}, {{HH:MM}} and {{Time}}",
                     name
                 )
             }
@@ -41,6 +41,11 @@ impl fmt::Display for PatternError {
 ///
 /// The captured values are numbered by their occurrence, so a pattern can contain two times:
 /// "zwischen {HH:MM} - {HH:MM} Uhr" fills `hour1`/`minute1` and `hour2`/`minute2`.
+///
+/// `{Time}` is the tolerant form of `{HH:MM}`: it takes every way a mail writes a time of day - "12",
+/// "12h", "12 Uhr", "12:30", "12.30", "12:30 Uhr" - with the minute 0 where none is given. Together
+/// with a tolerant `-` (see `appendLiteral`) one pattern "{Time} - {Time}" catches "12h - 16h",
+/// "12:00 – 16:00", "12-16 Uhr" and "12 Uhr bis 16 Uhr".
 #[derive(Debug)]
 pub struct DatePattern {
     pattern: String,
@@ -76,6 +81,10 @@ impl DatePattern {
                 }
                 "DD.MM" => regexStr.push_str(&format!(r"(?P<day{}>\d{{1,2}})\.(?P<month{}>\d{{1,2}})", index, index)),
                 "HH:MM" => regexStr.push_str(&format!(r"(?P<hour{}>\d{{1,2}}):(?P<minute{}>\d{{2}})", index, index)),
+                "Time" => regexStr.push_str(&format!(
+                    r"\b(?P<hour{}>\d{{1,2}})(?:[:.](?P<minute{}>\d{{2}}))?(?:\s*(?:h|Uhr)\b)?",
+                    index, index
+                )),
                 other => return Err(PatternError::UnknownPlaceholder(other.to_string())),
             }
             rest = &afterBrace[end + 1..];
@@ -126,12 +135,13 @@ impl DateMatch<'_> {
         })
     }
 
-    /// All times of the pattern, in the order of their `{HH:MM}` placeholders.
+    /// All times of the pattern, in the order of their `{HH:MM}` / `{Time}` placeholders. A `{Time}`
+    /// without minutes ("12h") is the full hour.
     pub fn times(&self) -> Vec<(u32, u32)> {
         (1..=self.placeholderCount)
             .filter_map(|index| {
                 let hour = self.namedNumber(&format!("hour{}", index))?;
-                let minute = self.namedNumber(&format!("minute{}", index))?;
+                let minute = self.namedNumber(&format!("minute{}", index)).unwrap_or(0);
                 Some((hour, minute))
             })
             .collect()
@@ -152,11 +162,20 @@ impl DateMatch<'_> {
     }
 }
 
+/// What a `-` standing alone between two placeholders matches: any dash, or "bis", with or without
+/// whitespace around it - "12-16h", "12 – 16 Uhr", "12 Uhr bis 16 Uhr".
+const RANGE_SEPARATOR: &str = r"\s*(?:[-\x{2010}-\x{2015}\x{2212}]|bis)\s*";
+
 /// Appends literal pattern text to the regex, letting every run of spaces match any whitespace.
 ///
 /// `\s` covers the non-breaking space too, so a pattern also matches text that was not normalized.
 fn appendLiteral(regexStr: &mut String, literal: &str) {
     if literal.is_empty() {
+        return;
+    }
+    // A range, as in "{Time} - {Time}": mails write it in every variant.
+    if literal.trim() == "-" {
+        regexStr.push_str(RANGE_SEPARATOR);
         return;
     }
     // Whitespace only - it still separates two placeholders, e.g. in "{HH:MM} {HH:MM}".
@@ -199,6 +218,49 @@ mod tests {
         assert_eq!(found.times(), vec![(13, 45), (15, 15)]);
         assert_eq!(found.weekday(), None);
         assert_eq!(found.dayAndMonth(), None);
+    }
+
+    #[test]
+    fn timePlaceholderTakesTheUsualWaysToWriteATimeSpan() {
+        let pattern = DatePattern::new("Zustellung heute {Time} - {Time}").unwrap();
+        let cases = [
+            ("Zustellung heute 12h - 16h Patrick", (12, 0), (16, 0)),
+            ("Zustellung heute 12:00 - 16:00", (12, 0), (16, 0)),
+            ("Zustellung heute 12:15 \u{2013} 16:45 Uhr", (12, 15), (16, 45)),
+            ("Zustellung heute 12.15-16.45", (12, 15), (16, 45)),
+            ("Zustellung heute 12-16 Uhr", (12, 0), (16, 0)),
+            ("Zustellung heute 12 Uhr bis 16 Uhr", (12, 0), (16, 0)),
+            ("Zustellung heute 9 h \u{2014} 13 h", (9, 0), (13, 0)),
+            ("Zustellung heute 12h\u{a0}-\u{a0}16h", (12, 0), (16, 0)),
+        ];
+        for (text, from, to) in cases {
+            let found = pattern.findIn(text).unwrap_or_else(|| panic!("no match in \"{}\"", text));
+            assert_eq!(found.times(), vec![from, to], "{}", text);
+        }
+        assert!(pattern.findIn("Zustellung heute").is_none());
+        assert!(pattern.findIn("Zustellung heute 12h").is_none());
+    }
+
+    #[test]
+    fn timePlaceholderLeavesATrailingUhrToThePattern() {
+        let pattern = DatePattern::new("zwischen {Time} und {Time} Uhr").unwrap();
+        assert_eq!(
+            pattern.findIn("zwischen 13:11 und 15:11 Uhr").unwrap().times(),
+            vec![(13, 11), (15, 11)]
+        );
+    }
+
+    #[test]
+    fn rangeDashStillMatchesTheExactForm() {
+        let pattern = DatePattern::new("heute zwischen {HH:MM} - {HH:MM} Uhr").unwrap();
+        assert_eq!(
+            pattern.findIn("heute zwischen 13:45 - 15:15 Uhr").unwrap().times(),
+            vec![(13, 45), (15, 15)]
+        );
+        assert_eq!(
+            pattern.findIn("heute zwischen 13:45\u{2013}15:15 Uhr").unwrap().times(),
+            vec![(13, 45), (15, 15)]
+        );
     }
 
     #[test]
